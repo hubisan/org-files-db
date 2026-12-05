@@ -44,6 +44,7 @@ use crate::{
     },
 };
 
+mod ad_hoc;
 mod candidate;
 mod discovery;
 mod filesystem;
@@ -51,15 +52,19 @@ mod filesystem_reconcile;
 mod plan;
 mod rows;
 mod snapshot;
+mod source_load;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use self::ad_hoc::*;
 pub(crate) use self::candidate::{CandidatePathNormalizer, CandidatePathResolution};
 use self::discovery::*;
 use self::filesystem::*;
 pub(crate) use self::plan::*;
 use self::rows::*;
 use self::snapshot::*;
+pub(crate) use self::source_load::FtsBuild;
+use self::source_load::*;
 
 #[derive(Debug)]
 pub struct Indexer<P> {
@@ -753,14 +758,26 @@ where
         }
         let indexing_context = IndexingContext::from_config(config, fts_backend_available);
 
-        let discovery = discover_org_files(config)?;
+        let DiscoveryResult {
+            files,
+            filesystem_entries,
+            indexed_universe,
+            missing_explicit_files: _missing_explicit_files,
+            had_exclusion_match,
+            ..
+        } = discover_sources(
+            config,
+            DiscoveryOptions {
+                internal_paths: InternalPathPolicy::Exclude,
+            },
+        )?;
         source_root_evidence
             .ensure_unchanged(
                 &SourceRootEvidenceSet::capture(config)
                     .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?,
             )
             .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
-        if discovery.files.is_empty() && !discovery.had_exclusion_match {
+        if files.is_empty() && !had_exclusion_match {
             let existing_indexed_files = existing_indexed_file_count(connection)?;
             if existing_indexed_files > 0 && !options.allow_empty {
                 return Err(IndexerError::RefusedEmptyRebuild {
@@ -769,28 +786,12 @@ where
             }
         }
 
-        let mut pending = Vec::with_capacity(discovery.files.len());
-        let mut skipped_diagnostics = Vec::new();
-        let _missing_explicit_files = discovery.missing_explicit_files;
-        for discovered in discovery.files {
-            let path = discovered.path.clone();
-            match self.prepare_discovered_file(discovered, config) {
-                Ok(prepared) => pending.push(prepared),
-                Err(error) => skipped_diagnostics.push(IndexDiagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    message: format!("skipped: {}", skip_cause(&error)),
-                    file_path: Some(path),
-                    line_number: None,
-                    byte_range: None,
-                }),
-            }
-        }
-        let mut filesystem_entries = Vec::with_capacity(discovery.filesystem_entries.len());
-        for (path, discovered) in discovery.filesystem_entries {
-            if let Some(entry) = FilesystemEntry::read(&path, discovered)? {
-                filesystem_entries.push(entry);
-            }
-        }
+        let (pending, failures) = self.prepare_org_files(files, config);
+        let skipped_diagnostics = failures
+            .iter()
+            .map(SourceFailure::skip_diagnostic)
+            .collect();
+        let filesystem_entries = read_filesystem_entries(filesystem_entries)?;
         source_root_evidence
             .ensure_unchanged(
                 &SourceRootEvidenceSet::capture(config)
@@ -809,77 +810,25 @@ where
                     source,
                 })
             })?;
-        {
-            let mut statement = FilesystemEntry::prepare_upsert(&tx)?;
-            for entry in filesystem_entries {
-                entry.upsert(&mut statement)?;
-            }
-        }
-        DbWriter::set_metadata_flag(
+        let report = write_prepared_sources(
             &tx,
-            DB_METADATA_BODY_TEXT_AVAILABLE_KEY,
-            config.search.index_body_text,
-        )
-        .map_err(IndexerError::Write)?;
+            pending,
+            filesystem_entries,
+            skipped_diagnostics,
+            SourceWriteOptions {
+                index_body_text: config.search.index_body_text,
+                fts: if config.search.fts5_enabled {
+                    FtsBuild::Enabled {
+                        substring: config.search.substring_search,
+                    }
+                } else {
+                    FtsBuild::Disabled
+                },
+            },
+        )?;
 
-        let mut report = RebuildReport {
-            diagnostics: skipped_diagnostics,
-            ..RebuildReport::default()
-        };
-        for pending_file in pending {
-            debug_assert_eq!(
-                pending_file.file_record.identity.as_deref(),
-                Some(pending_file.identity.as_bytes())
-            );
-            let file_record = file_record_for_write(&pending_file.file_record, &pending_file.path)?;
-            let file_id = DbWriter::upsert_file(&tx, &file_record).map_err(IndexerError::Write)?;
-            let heading_count = index_document(
-                &tx,
-                file_id,
-                &pending_file.document,
-                &pending_file.todo_keywords,
-                config.search.index_body_text,
-            )
-            .map_err(IndexerError::Write)?;
-            let indexed_file = IndexedFile {
-                path: pending_file.path.clone(),
-                file_id,
-                heading_count,
-            };
-
-            report
-                .diagnostics
-                .extend(pending_file.diagnostics.iter().cloned());
-            report.diagnostics.extend(
-                pending_file
-                    .document
-                    .diagnostics
-                    .iter()
-                    .cloned()
-                    .map(IndexDiagnostic::from),
-            );
-            report.indexed_files.push(indexed_file);
-        }
-
-        if config.search.fts5_enabled {
-            DbWriter::rebuild_heading_fts(&tx, config.search.index_body_text)
-                .map_err(IndexerError::Write)?;
-            DbWriter::rebuild_heading_trigram_fts(&tx, config.search.substring_search)
-                .map_err(IndexerError::Write)?;
-            persist_search_trust_metadata(
-                &tx,
-                true,
-                config.search.index_body_text,
-                config.search.substring_search,
-            )
-            .map_err(IndexerError::Write)?;
-        } else {
-            DbWriter::rebuild_heading_trigram_fts(&tx, false).map_err(IndexerError::Write)?;
-            persist_search_trust_metadata(&tx, false, false, false).map_err(IndexerError::Write)?;
-        }
-
-        let _resolution_report = LinkResolver::resolve_all(&tx, &discovery.indexed_universe)
-            .map_err(IndexerError::Write)?;
+        let _resolution_report =
+            LinkResolver::resolve_all(&tx, &indexed_universe).map_err(IndexerError::Write)?;
         indexing_context.persist(&tx).map_err(IndexerError::Write)?;
         source_root_evidence
             .ensure_unchanged(

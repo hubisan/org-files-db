@@ -1,8 +1,10 @@
 use super::{
-    capture_stable_source_with, discover_org_files, ChangeApplicationRejection,
-    ChangeApplicationResult, ChangePlanningOptions, ChangePlanningResult, DiscoveredOrgFile,
-    FileMetadata, FileSnapshotReader, IndexInvalidationSet, IndexedFile, Indexer, IndexerError,
-    PersistedFileSnapshot, PlannedCurrentFile, PlanningScope, RebuildOptions,
+    capture_stable_source_with, discover_org_files, discover_sources, read_filesystem_entries,
+    write_prepared_sources, ChangeApplicationRejection, ChangeApplicationResult,
+    ChangePlanningOptions, ChangePlanningResult, DiscoveredOrgFile, DiscoveryOptions, FileMetadata,
+    FileSnapshotReader, FtsBuild, IndexInvalidationSet, IndexedFile, Indexer, IndexerError,
+    InternalPathPolicy, PersistedFileSnapshot, PlannedCurrentFile, PlanningScope, RebuildOptions,
+    SourceWriteOptions,
 };
 use crate::test_support::{write_file, TestDir};
 use crate::{
@@ -5240,6 +5242,78 @@ fn empty_rebuild_with_fts_enabled_recreates_empty_heading_fts_state() {
 }
 
 #[test]
+fn shared_source_write_builds_queryable_in_memory_index() {
+    let test_dir = TestDir::new("shared-source-write-in-memory");
+    let org_path = test_dir.path().join("notes.org");
+    write_file(&org_path, "* Shared\nShared body text.\n");
+    let config = Config {
+        db_path: test_dir.path().join("db.sqlite"),
+        files: vec![org_path.clone()],
+        dirs: Vec::new(),
+        links: Default::default(),
+        todo: Default::default(),
+        search: SearchConfig {
+            fts5_enabled: false,
+            index_body_text: true,
+            substring_search: false,
+        },
+        query: Default::default(),
+        index: Default::default(),
+        discovery: Default::default(),
+    };
+    let mut connection =
+        open_in_memory_database_with_schema(&SchemaDefinition::new(CURRENT_SCHEMA_VERSION, false))
+            .expect("in-memory database should open");
+
+    let discovery = discover_sources(
+        &config,
+        DiscoveryOptions {
+            internal_paths: InternalPathPolicy::Include,
+        },
+    )
+    .expect("discovery should succeed");
+    let (files, failures) =
+        Indexer::new(OrgizeAdapter::new()).prepare_org_files(discovery.files, &config);
+    assert!(failures.is_empty());
+    let filesystem_entries = read_filesystem_entries(discovery.filesystem_entries)
+        .expect("filesystem entries should load");
+    let tx = connection.transaction().expect("transaction should start");
+    let report = write_prepared_sources(
+        &tx,
+        files,
+        filesystem_entries,
+        Vec::new(),
+        SourceWriteOptions {
+            index_body_text: true,
+            fts: FtsBuild::Disabled,
+        },
+    )
+    .expect("shared source write should succeed");
+    tx.commit().expect("transaction should commit");
+
+    assert_eq!(report.indexed_files.len(), 1);
+    let body: String = connection
+        .query_row(
+            "SELECT heading_bodies.body_text
+                 FROM heading_bodies
+                 INNER JOIN headings ON headings.id = heading_bodies.heading_id
+                 WHERE headings.title = 'Shared'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("heading body should load");
+    assert_eq!(body, "Shared body text.");
+    let body_text_available: String = connection
+        .query_row(
+            "SELECT value FROM db_metadata WHERE key = ?1",
+            [DB_METADATA_BODY_TEXT_AVAILABLE_KEY],
+            |row| row.get(0),
+        )
+        .expect("body-text capability should load");
+    assert_eq!(body_text_available, "1");
+}
+
+#[test]
 fn rebuild_stores_heading_bodies_only_when_body_indexing_is_enabled() {
     let test_dir = TestDir::new("heading-bodies-enabled");
     let org_path = test_dir.path().join("notes.org");
@@ -7915,4 +7989,56 @@ fn transient_classification_covers_busy_database_and_vanished_files_only() {
         source: std::io::Error::from(std::io::ErrorKind::NotFound),
     }
     .is_transient());
+}
+
+#[test]
+fn ad_hoc_index_builds_trigram_only_for_substring() {
+    let test_dir = TestDir::new("ad-hoc-trigram");
+    write_file(&test_dir.path().join("notes/a.org"), "* Alpha\nbody\n");
+    let cwd = test_dir.path().to_path_buf();
+    let sources = super::resolve_ad_hoc_sources(&cwd, &[PathBuf::from("notes")], false)
+        .expect("sources should resolve");
+    let base = Config {
+        db_path: cwd.join("unused.sqlite"),
+        files: Vec::new(),
+        dirs: Vec::new(),
+        links: Default::default(),
+        todo: Default::default(),
+        search: Default::default(),
+        ..Default::default()
+    };
+    let config = super::ad_hoc_config(&base, &sources, &cwd);
+    for substring in [false, true] {
+        let index = Indexer::new(OrgizeAdapter::new())
+            .build_ad_hoc_index(
+                &config,
+                &sources,
+                super::AdHocIndexOptions {
+                    fts: FtsBuild::Enabled { substring },
+                    org_content: true,
+                },
+            )
+            .expect("ad-hoc index should build");
+        let has_table = |name: &str| -> bool {
+            index
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .expect("table lookup should work")
+        };
+        let substring_indexed: String = index
+            .connection
+            .query_row(
+                "SELECT value FROM db_metadata WHERE key = 'fts_substring_indexed'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("metadata should load");
+        assert!(has_table("heading_fts"), "substring={substring}");
+        assert_eq!(has_table("heading_trigram_fts"), substring);
+        assert_eq!(substring_indexed, if substring { "1" } else { "0" });
+    }
 }

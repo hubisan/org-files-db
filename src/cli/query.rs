@@ -4,13 +4,15 @@ use std::{
     path::Path,
 };
 
+use rusqlite::Connection;
+
 use crate::{
     db::{index_state::IndexState, open_existing_database_read_only, read_index_state},
     presentation::{PresentationResponse, PresentationSpec},
     query::{
         execute_and_shape_query, load_link_target_locations, parse_query,
         result::validate_filesystem_query_options, sqlite_query_validation_options, validate_query,
-        QueryExecutionOptions, QueryInclude, QueryResponse,
+        QueryExecutionOptions, QueryInclude, QueryResponse, QueryValidationOptions, ValidatedQuery,
     },
 };
 
@@ -112,25 +114,19 @@ pub(super) fn query_response_with_restriction(
         let state = read_index_state(&connection).map_err(CliError::IndexState)?;
         guard.check(&state)?;
     }
-    let parsed = parse_query(query).map_err(CliError::QueryParse)?;
-    let validation_options =
-        sqlite_query_validation_options(&connection).map_err(CliError::QueryExecute)?;
-    let validated = validate_query(parsed, &validation_options).map_err(CliError::QueryValidate)?;
-    let explicit_includes = includes
-        .iter()
-        .copied()
-        .map(QueryInclude::from)
-        .collect::<Vec<_>>();
-    let options = QueryExecutionOptions {
-        output_mode: output.into(),
-        includes: explicit_includes,
-        query_timezone: config.query.timezone.clone(),
-        now_utc: None,
-        restricted_file_paths: selection.restricted_file_paths,
-        show_hidden: selection.show_hidden,
-    };
-    let response =
-        execute_and_shape_query(&connection, &validated, &options).map_err(CliError::QueryShape)?;
+    let validated = parse_and_validate(query, || {
+        sqlite_query_validation_options(&connection).map_err(CliError::QueryExecute)
+    })?;
+    let response = execute_json_query(
+        &connection,
+        &validated,
+        explicit_query_includes(includes),
+        QueryExecution {
+            output,
+            query_timezone: config.query.timezone.clone(),
+            selection,
+        },
+    )?;
     if !guard.is_empty() {
         connection
             .execute_batch("COMMIT")
@@ -163,38 +159,22 @@ pub(super) fn presentation_response_with_restriction(
 
     let state = read_index_state(&connection).map_err(CliError::IndexState)?;
     guard.check(&state)?;
-    let parsed = parse_query(query).map_err(CliError::QueryParse)?;
-    let validation_options =
-        sqlite_query_validation_options(&connection).map_err(CliError::QueryExecute)?;
-    let validated = validate_query(parsed, &validation_options).map_err(CliError::QueryValidate)?;
-    validate_filesystem_query_options(validated.target(), output.into(), !includes.is_empty())
-        .map_err(CliError::QueryShape)?;
-    // `--include` adds nothing to a presentation response; only the includes
-    // the columns, sort rules and row source need are loaded.
-    let query_includes = spec
-        .required_includes_for_query_target(validated.target)
-        .map_err(CliError::PresentationSpec)?;
-    let options = QueryExecutionOptions {
-        output_mode: output.into(),
-        includes: query_includes,
-        query_timezone: config.query.timezone.clone(),
-        now_utc: None,
-        restricted_file_paths: selection.restricted_file_paths,
-        show_hidden: selection.show_hidden,
-    };
-    let query_response =
-        execute_and_shape_query(&connection, &validated, &options).map_err(CliError::QueryShape)?;
-    let link_targets = load_link_target_locations(&connection, &query_response.results)
-        .map_err(CliError::QueryShape)?;
-    let response = spec
-        .build_response(
-            state.database_id,
-            state.generation,
-            query_response.results,
-            &link_targets,
-        )
-        .map_err(CliError::PresentationBuild)?
-        .for_query_target(query_response.target);
+    let validated = parse_and_validate(query, || {
+        sqlite_query_validation_options(&connection).map_err(CliError::QueryExecute)
+    })?;
+    let query_includes = presentation_query_includes(&validated, output, includes, spec)?;
+    let response = execute_presentation_query(
+        &connection,
+        state,
+        &validated,
+        spec,
+        query_includes,
+        QueryExecution {
+            output,
+            query_timezone: config.query.timezone.clone(),
+            selection,
+        },
+    )?;
 
     connection
         .execute_batch("COMMIT")
@@ -203,6 +183,90 @@ pub(super) fn presentation_response_with_restriction(
             source,
         })?;
     Ok(response)
+}
+
+/// Parses `query`, then reads the validation options and validates it.
+pub(super) fn parse_and_validate(
+    query: &str,
+    validation_options: impl FnOnce() -> Result<QueryValidationOptions, CliError>,
+) -> Result<ValidatedQuery, CliError> {
+    let parsed = parse_query(query).map_err(CliError::QueryParse)?;
+    let options = validation_options()?;
+    validate_query(parsed, &options).map_err(CliError::QueryValidate)
+}
+
+pub(super) fn explicit_query_includes(includes: &[CliQueryInclude]) -> Vec<QueryInclude> {
+    includes.iter().copied().map(QueryInclude::from).collect()
+}
+
+/// Checks the presentation options against the query and returns the
+/// includes the columns, sort rules and row source need.
+pub(super) fn presentation_query_includes(
+    validated: &ValidatedQuery,
+    output: CliQueryOutput,
+    includes: &[CliQueryInclude],
+    spec: &PresentationSpec,
+) -> Result<Vec<QueryInclude>, CliError> {
+    validate_filesystem_query_options(validated.target(), output.into(), !includes.is_empty())
+        .map_err(CliError::QueryShape)?;
+    // `--include` adds nothing to a presentation response; only the includes
+    // the columns, sort rules and row source need are loaded.
+    spec.required_includes_for_query_target(validated.target)
+        .map_err(CliError::PresentationSpec)
+}
+
+/// Settings shared by the indexed and the ad-hoc query execution.
+pub(super) struct QueryExecution {
+    pub(super) output: CliQueryOutput,
+    pub(super) query_timezone: Option<String>,
+    pub(super) selection: QuerySelection,
+}
+
+impl QueryExecution {
+    fn options(self, includes: Vec<QueryInclude>) -> QueryExecutionOptions {
+        QueryExecutionOptions {
+            output_mode: self.output.into(),
+            includes,
+            query_timezone: self.query_timezone,
+            now_utc: None,
+            restricted_file_paths: self.selection.restricted_file_paths,
+            show_hidden: self.selection.show_hidden,
+        }
+    }
+}
+
+pub(super) fn execute_json_query(
+    connection: &Connection,
+    validated: &ValidatedQuery,
+    includes: Vec<QueryInclude>,
+    execution: QueryExecution,
+) -> Result<QueryResponse, CliError> {
+    let options = execution.options(includes);
+    execute_and_shape_query(connection, validated, &options).map_err(CliError::QueryShape)
+}
+
+pub(super) fn execute_presentation_query(
+    connection: &Connection,
+    state: IndexState,
+    validated: &ValidatedQuery,
+    spec: &PresentationSpec,
+    query_includes: Vec<QueryInclude>,
+    execution: QueryExecution,
+) -> Result<PresentationResponse, CliError> {
+    let options = execution.options(query_includes);
+    let query_response =
+        execute_and_shape_query(connection, validated, &options).map_err(CliError::QueryShape)?;
+    let link_targets = load_link_target_locations(connection, &query_response.results)
+        .map_err(CliError::QueryShape)?;
+    Ok(spec
+        .build_response(
+            state.database_id,
+            state.generation,
+            query_response.results,
+            &link_targets,
+        )
+        .map_err(CliError::PresentationBuild)?
+        .for_query_target(query_response.target))
 }
 
 pub(super) fn read_restricted_file_paths(source: &str) -> Result<Vec<String>, CliError> {

@@ -38,6 +38,13 @@ pub enum QueryInclude {
     Target,
 }
 
+impl QueryInclude {
+    /// Whether the include reads link resolution results.
+    pub const fn requires_link_resolution(self) -> bool {
+        matches!(self, Self::Target | Self::Backlinks)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryExecutionOptions {
     pub output_mode: QueryOutputMode,

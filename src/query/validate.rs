@@ -22,6 +22,37 @@ impl ValidatedQuery {
     pub fn predicate(&self) -> Option<&ValidatedExpr> {
         self.predicate.as_ref()
     }
+
+    /// The first predicate, at any depth, whose result depends on link
+    /// resolution.
+    pub fn link_resolution_predicate(&self) -> Option<&str> {
+        self.predicate
+            .as_ref()
+            .and_then(ValidatedExpr::link_resolution_predicate)
+    }
+}
+
+/// Predicates that read link resolution results.
+const LINK_RESOLUTION_PREDICATES: [&str; 4] = ["status", "target", "links-to", "linked-from"];
+
+impl ValidatedExpr {
+    fn link_resolution_predicate(&self) -> Option<&str> {
+        match self {
+            Self::And(exprs) | Self::Or(exprs) => {
+                exprs.iter().find_map(Self::link_resolution_predicate)
+            }
+            Self::Not(expr) => expr.link_resolution_predicate(),
+            Self::Predicate(predicate) => {
+                if LINK_RESOLUTION_PREDICATES.contains(&predicate.name.as_str()) {
+                    return Some(&predicate.name);
+                }
+                predicate.args.iter().find_map(|arg| match arg {
+                    ValidatedArg::NestedQuery(query) => query.link_resolution_predicate(),
+                    ValidatedArg::Scalar(_) => None,
+                })
+            }
+        }
+    }
 }
 
 /// Only the validator constructs this; the compiler relies on its invariants.

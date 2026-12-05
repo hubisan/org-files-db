@@ -493,12 +493,13 @@ The command does not execute a structural query. Read [[./design/index-generatio
 
 * ~orgfdb query~
 
-~query~ runs the structural query language against the existing SQLite database. Use ~(fs-files)~ and ~(fs-dirs)~ to query filesystem metadata from the configured directory trees.
+~query~ runs the structural query language against the existing SQLite database. Use ~(fs-files)~ and ~(fs-dirs)~ to query filesystem metadata from the configured directory trees. With ~--source~, it runs against a short-lived in-memory index of the named files and directories instead (see [[*Ad-hoc sources][Ad-hoc sources]]).
 
 ** Synopsis
 
 #+begin_src shell
 orgfdb query [OPTIONS] QUERY
+orgfdb query --source PATH [--source PATH ...] [--recursive] [OPTIONS] QUERY
 #+end_src
 
 Quote the complete query expression in normal shells:
@@ -524,6 +525,8 @@ Read [[./reference/query-language.org][Structural Query Language]] for complete 
 - ~--expect-database-id ID~ fails with a ~stale-index~ error unless the committed database id equals ~ID~.
 - ~--expect-generation N~ fails with a ~stale-index~ error unless the committed generation equals ~N~.
 - ~--config PATH~ selects database and query-time configuration.
+- ~--source PATH~ indexes the Org file or directory ~PATH~ in memory and queries it instead of the database. Repeatable.
+- ~--recursive~ also indexes the subdirectories of every directory source. It requires ~--source~.
 
 ~--presentation-spec-json~ is valid only with ~--format presentation-json~. The presentation format requires this option.
 
@@ -665,6 +668,71 @@ The restriction applies to ~headings~, ~links~, and ~files~ by owning indexed fi
 
 This option can support file-based client refresh work. It does not prove that every higher-level cached view is safe to patch.
 
+** Ad-hoc sources
+
+~--source PATH~ indexes the named files and directories into a short-lived in-memory SQLite database and runs the normal query on it. It needs no configuration file and no existing database. All targets work: ~headings~, ~files~, ~links~, ~fs-files~ and ~fs-dirs~.
+
+#+begin_src shell
+orgfdb query --source ~/Downloads/notes.org '(headings (todo "NEXT"))'
+orgfdb query --source ~/projects/foo --recursive '(headings (has-text "sqlite"))'
+orgfdb query --source ~/Downloads --recursive '(fs-files (extension "pdf"))'
+#+end_src
+
+*** Sources
+
+- Relative paths resolve against the current working directory.
+- A directory, or a symlink to one, is a source root like a configured ~[[dirs]]~ entry without excludes. ~--recursive~ applies to every directory source. Canonical deduplication, symlink and cycle handling and hidden-entry visibility work as for configured directories.
+- A regular file, or a symlink to one, is parsed as Org only when its supplied path ends in ~.org~, ASCII case-insensitively. Any other explicit file yields no Org rows and no warning.
+- Every explicit file appears in ~fs-files~, whatever its extension, with the same fields as a discovered file. The row uses the canonical path, so a symlink is listed as its target.
+- An explicit file is visible even when its name starts with a dot.
+- The parent directory of an explicit file gets no ~fs-dirs~ row.
+- The content of an explicit file is never read unless it is parsed as Org.
+- A file reached through several sources is indexed and listed once.
+
+*** Index contents
+
+Heading body text is always stored, so ~has-text~ works whatever the configuration says. A ~query --source~ index has no full-text index (see [[*Searching ad-hoc sources][~search --source~]]) and no link resolution. Discovery excludes no database files, SQLite sidecars or presentation caches: a file named ~org-files-db.sqlite~ inside a source directory is an ordinary file there.
+
+Filesystem queries (~fs-files~, ~fs-dirs~) skip Org parsing and read no Org file content: they build only the filesystem metadata, a bad ~.org~ file gives no warning, and an unreadable or invalid explicit ~.org~ source does not fail them. Their results equal those of a parsed run.
+
+The command writes no file. The configured database and the presentation-view cache are neither opened nor created, and SQLite keeps its temporary storage in memory.
+
+*** Links
+
+Everything about stored links works: the ~links~ target with ~link-type~, ~source-context~, ~link-target~, ~link-description~, ~has-description~ and ~source~; ~has-link~, also with a nested query of those predicates; the includes ~links~ and ~source~; and the presentation columns ~link-type~, ~link-target~, ~link-description~ and ~source-outline-path~. Resolution fields of link results are ~null~, which means that no resolver pass ran, and presentation link records have ~null~ target positions.
+
+These need link resolution and fail with ~query-invalid~ (exit code ~1~) before any source is read:
+
+- the predicates ~status~, ~target~, ~links-to~ and ~linked-from~, anywhere in the query, also nested;
+- the includes ~target~ and ~backlinks~, in both formats;
+- the presentation columns ~resolution-status~ and ~target-outline-path~, displayed or sort-only.
+
+*** Errors
+
+Sources you name must be delivered; discovered files are best effort.
+
+An explicit file that is not parsed as Org cannot fail: it is listed in ~fs-files~ from its metadata alone, even when its content is unreadable.
+
+- A missing explicit source, an inaccessible explicit directory, or a path that is neither a regular file nor a directory fails with ~io~.
+- When the query targets ~headings~, ~files~ or ~links~, an explicit ~.org~ file fails with ~io~ when it cannot be read or changes while it is read, and with ~source-invalid~ when it is not valid UTF-8 or cannot be parsed.
+- Both errors carry the absolute path of the named source, resolved lexically against the current working directory without following symlinks, and use the cause text of the ~rebuild~ warning, for example ~/path/to/file.org: file is not valid UTF-8~.
+- When the query targets ~headings~, ~files~ or ~links~, a discovered file with any of these problems is skipped with the ~rebuild~ warning on stderr (see [[*Unreadable or unparsable files][Unreadable or unparsable files]]), and the query succeeds.
+
+The first failure wins and exactly one error is written, also with ~--error-format json~. The order is: Clap usage errors, configuration errors, query parsing and validation including the link rule, explicit sources in command-line order, then explicit file content, which only Org targets read.
+
+*** Configuration
+
+Without ~--config~, built-in defaults apply. With ~--config~, the file must be valid, but only these sections apply:
+
+- ~[todo]~ and ~[links]~, which feed the parser, so ad-hoc parsing matches an indexed parse;
+- ~[query]~, so the timezone affects relative and offset-free date predicates.
+
+~db_path~, ~files~, ~files_exclude~, ~dirs~, ~[index]~ and ~[search]~ never apply.
+
+*** Identity
+
+The normal JSON contract is unchanged. Every ~presentation-json~ response has a fresh random ~database_id~; ~generation~ is ~0~ and has no meaning. Result ids and ~database_id~ are valid only inside the response that returned them: refresh an ad-hoc result by running the full query again, never with ~(id N ...)~. ~--expect-database-id~ and ~--expect-generation~ cannot be combined with ~--source~ (Clap usage error, exit code ~2~). ~--output~, ~--format~, ~--presentation-spec-json~, ~--hidden~, ~--restrict-files-json~ and the allowed ~--include~ values behave as for indexed queries.
+
 * ~orgfdb search~
 
 ~search~ runs a raw SQLite FTS5 ~MATCH~ expression against the trusted derived heading index.
@@ -674,7 +742,7 @@ Search is separate from the structural query language.
 ** Synopsis
 
 #+begin_src shell
-orgfdb search [--title | --body] [--occurrences] [--substring] [--config PATH] [--format json | --json] EXPRESSION
+orgfdb search [--title | --body] [--occurrences] [--substring] [--source PATH]... [--recursive] [--config PATH] [--format json | --json] EXPRESSION
 #+end_src
 
 The expression must not be empty.
@@ -686,14 +754,22 @@ Without ~--title~ or ~--body~, search uses both indexed FTS columns.
 
 The two scope options conflict.
 
-~--substring~ uses the trigram index of ~search.substring_search~ instead of the word index. Each term then matches any substring of at least three characters, so ~zept~ finds "Rezept" and ~"ide" AND "est"~ needs both substrings. Shorter terms match nothing. Case and diacritics are ignored. Without the index, search fails with ~index-not-trusted~ and asks to set ~substring_search = true~ and rebuild. ~--substring~ works with ~--title~, ~--body~ and ~--occurrences~.
+~--substring~ uses the trigram index of ~search.substring_search~ instead of the word index. Each term then matches any substring of at least three characters, so ~zept~ finds "Rezept" and ~"ide" AND "est"~ needs both substrings. Shorter terms match nothing. Case and diacritics are ignored. Without the index, indexed search fails with ~index-not-trusted~ and asks to set ~substring_search = true~ and rebuild. ~--substring~ works with ~--title~, ~--body~ and ~--occurrences~.
 
 If one scope option is active, the expression cannot contain its own explicit FTS column filter.
 With a scope option, parentheses outside double-quoted strings must be balanced and a ~)~ may not close more than was opened, so the expression cannot escape the scope.
 
+** Searching ad-hoc sources
+
+~--source PATH~ (repeatable) searches Org files and directories without a database: the sources are indexed into a short-lived in-memory database and searched there. ~--recursive~ also indexes subdirectories of directory sources and needs ~--source~. Sources, discovery, errors, the ~rebuild~ warning for skipped files, ~--error-format json~, ~--config~ handling and the guarantee that no file is written are those of ~query --source~; see [[*Ad-hoc sources][Ad-hoc sources]] under ~orgfdb query~. Result ids are valid only inside one response.
+
+The word index is always built with heading body text, so ~--title~, ~--body~ and ~--occurrences~ need no search configuration. The trigram index is built only with ~--substring~, whose terms of fewer than three characters match nothing. ~[search]~ from ~--config~ never applies, and the "Search requirements" below do not: ad-hoc search never fails with ~search-disabled~ or ~index-not-trusted~. Only ~[todo]~, ~[links]~ and ~[query]~ of ~--config~ apply, as for ~query --source~.
+
+An FTS5 syntax error in the expression is reported before any source is read, so the order is: Clap usage errors, configuration errors, the empty expression and scope misuse, FTS5 syntax errors, explicit sources in command-line order, then explicit file content. The output is the same as for indexed search.
+
 ** Search requirements
 
-Search requires all of these conditions:
+Indexed search (without ~--source~) requires all of these conditions:
 
 - the active configuration has ~search.fts5_enabled = true~
 - the opened SQLite build supports FTS5
@@ -781,7 +857,7 @@ Search returns normalized structural heading fields. It does not return structur
 
 SQLite FTS5 decides what matched, with its own tokenizer and query rules: a phrase is one run, a prefix query marks each whole token it matched, and terms only under ~NOT~ are not marked. FTS5 matches tokens, so markup around a word (~=Code test=~) does not hide it and the run covers the word only. One row can have several occurrences, and a row of a heading whose body matched lists only the body occurrences.
 
-The positions are those of the last index run. If the file changed after that, they can be wrong until the watcher or ~orgfdb rebuild~ indexes it again. A file title taken from the file name has no source position: ~line~, ~column~, ~byte_start~ and ~byte_end~ are ~null~ there. Body occurrences need an index built with ~search.index_body_text = true~.
+The positions are those of the last index run. If the file changed after that, they can be wrong until the watcher or ~orgfdb rebuild~ indexes it again. A file title taken from the file name has no source position: ~line~, ~column~, ~byte_start~ and ~byte_end~ are ~null~ there. In indexed search, body occurrences need an index built with ~search.index_body_text = true~; ad-hoc search always stores body text.
 
 * Exit codes
 
@@ -816,11 +892,12 @@ With ~json~, an error is written to standard error as exactly one line of JSON, 
 - ~usage~: invalid arguments, including Clap usage errors (exit code ~2~), invalid presentation specs, and unreadable or invalid ~--restrict-files-json~ input.
 - ~config~: the config file is missing, unreadable or invalid.
 - ~database~: the database cannot be opened, read or migrated, an index run failed, or the index state or schema is unsupported.
-- ~index-not-trusted~: ~search~ cannot use the FTS index because it is missing, untrusted, incompatible or was built without body text. Run ~orgfdb rebuild~.
-- ~search-disabled~: ~search~ was run while ~[search].fts5_enabled~ is false.
-- ~query-invalid~: a structural query or an FTS5 search expression does not parse or validate.
+- ~index-not-trusted~: indexed ~search~ (without ~--source~) cannot use the FTS index because it is missing, untrusted, incompatible or was built without body text. Run ~orgfdb rebuild~.
+- ~search-disabled~: indexed ~search~ (without ~--source~) was run while ~[search].fts5_enabled~ is false.
+- ~query-invalid~: a structural query or an FTS5 search expression does not parse or validate, or an ad-hoc query needs link resolution.
 - ~stale-index~: ~query~ was run with ~--expect-database-id~ or ~--expect-generation~ and the committed index state differs. Reload the ids from a fresh response.
-- ~io~: a filesystem, output, watcher or watcher-control socket error.
+- ~io~: a filesystem, output, watcher or watcher-control socket error, including an ad-hoc source that is missing, inaccessible or unreadable.
+- ~source-invalid~: an explicit ad-hoc ~.org~ source is not valid UTF-8 or cannot be parsed.
 - ~internal~: a failure that should not happen, such as a rendering or presentation build error. Report it as a bug.
 
 Adding a kind or a field is a compatible change; renaming or removing one is not.
