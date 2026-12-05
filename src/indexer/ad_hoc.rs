@@ -226,7 +226,9 @@ impl<P: OrgParserCore> Indexer<P> {
             return Err(AdHocIndexError::Source(error));
         }
 
-        let filesystem_entries = read_filesystem_entries(discovery.filesystem_entries)?;
+        let mut entries = discovery.filesystem_entries;
+        add_explicit_file_entries(&mut entries, sources);
+        let filesystem_entries = read_filesystem_entries(entries)?;
         let schema = SchemaDefinition::new(
             CURRENT_SCHEMA_VERSION,
             matches!(options.fts, FtsBuild::Enabled { .. }),
@@ -264,5 +266,29 @@ fn explicit_source_error(path: &Path, error: &IndexerError) -> AdHocSourceError 
         path: path.to_path_buf(),
         kind,
         cause: skip_cause(error),
+    }
+}
+
+/// Adds every explicit file as a visible `fs-files` entry, whatever its extension.
+/// Explicit files are visible like configured roots; their parents get no entry.
+/// The key is the canonical path, so a symlink is listed as its target and a file
+/// reached twice yields one row.
+fn add_explicit_file_entries(
+    entries: &mut BTreeMap<PathBuf, DiscoveredFilesystemEntry>,
+    sources: &AdHocSources,
+) {
+    for source in &sources.sources {
+        if matches!(
+            source.kind,
+            AdHocSourceKind::OrgFile | AdHocSourceKind::OtherFile
+        ) {
+            entries
+                .entry(source.canonical.clone())
+                .and_modify(|entry| entry.visible = true)
+                .or_insert(DiscoveredFilesystemEntry {
+                    kind: FilesystemKind::File,
+                    visible: true,
+                });
+        }
     }
 }

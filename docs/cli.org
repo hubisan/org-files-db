@@ -683,7 +683,11 @@ orgfdb query --source ~/Downloads --recursive '(fs-files (extension "pdf"))'
 - Relative paths resolve against the current working directory.
 - A directory, or a symlink to one, is a source root like a configured ~[[dirs]]~ entry without excludes. ~--recursive~ applies to every directory source. Canonical deduplication, symlink and cycle handling and hidden-entry visibility work as for configured directories.
 - A regular file, or a symlink to one, is parsed as Org only when its supplied path ends in ~.org~, ASCII case-insensitively. Any other explicit file yields no Org rows and no warning.
-- A file reached through several sources is indexed once.
+- Every explicit file appears in ~fs-files~, whatever its extension, with the same fields as a discovered file. The row uses the canonical path, so a symlink is listed as its target.
+- An explicit file is visible even when its name starts with a dot.
+- The parent directory of an explicit file gets no ~fs-dirs~ row.
+- The content of an explicit file is never read unless it is parsed as Org.
+- A file reached through several sources is indexed and listed once.
 
 *** Index contents
 
@@ -704,6 +708,8 @@ These need link resolution and fail with ~query-invalid~ (exit code ~1~) before 
 *** Errors
 
 Sources you name must be delivered; discovered files are best effort.
+
+An explicit file that is not parsed as Org cannot fail: it is listed in ~fs-files~ from its metadata alone, even when its content is unreadable.
 
 - A missing explicit source, an inaccessible explicit directory, or a path that is neither a regular file nor a directory fails with ~io~.
 - An explicit ~.org~ file fails with ~io~ when it cannot be read or changes while it is read, and with ~source-invalid~ when it is not valid UTF-8 or cannot be parsed.

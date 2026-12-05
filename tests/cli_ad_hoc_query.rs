@@ -129,6 +129,18 @@ fn explicit_non_org_source_writes_no_warning() {
 }
 
 #[test]
+fn unreadable_explicit_non_org_source_is_listed() {
+    let fixture = Fixture::new("unreadable-non-org");
+    fixture.write("report.pdf", b"%PDF\n");
+    make_unreadable(&fixture.path("report.pdf"));
+    let output = fixture.run(&["query", "--source", "report.pdf", "(fs-files)"]);
+    let paths = file_paths(&stdout_json(&output));
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!(paths[0].ends_with("/report.pdf"), "{paths:?}");
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
 fn unreadable_explicit_sources_fail_with_io() {
     let fixture = Fixture::new("unreadable");
     fixture.write("locked.org", b"* Locked\n");

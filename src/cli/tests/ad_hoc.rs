@@ -452,6 +452,86 @@ fn ad_hoc_explicit_non_org_file_yields_no_org_rows() {
 }
 
 #[test]
+fn ad_hoc_explicit_files_are_listed_once() {
+    let tree = Tree::new("ad-hoc-explicit-files");
+    let list =
+        |args: Vec<String>, query: &str| result_paths(&run_json(query_args(&args, query, &[])));
+    let names = |paths: Vec<String>| {
+        paths
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&format!("{}/", tree.root.display()))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Any extension, once, and no parent directory row.
+    let both = source_args(&tree, &["other.txt", "single.org"], false);
+    assert_eq!(
+        names(list(both.clone(), "(fs-files)")),
+        ["other.txt", "single.org"]
+    );
+    assert!(list(both, "(fs-dirs)").is_empty());
+
+    // The row equals the row of a file discovered in a directory.
+    for spec in [None, Some(FILESYSTEM_SPEC)] {
+        let row = |sources: &[&str]| {
+            let args = source_args(&tree, sources, false);
+            let value = normalize(&run_json(query_args(
+                &args,
+                "(fs-files)",
+                &format_args(spec),
+            )));
+            let rows = value["results"].as_array().unwrap().clone();
+            let matching = rows
+                .into_iter()
+                .filter(|row| row.to_string().contains("readme.txt"))
+                .collect::<Vec<_>>();
+            assert_eq!(matching.len(), 1, "{spec:?}");
+            matching[0].clone()
+        };
+        assert_eq!(row(&["notes/readme.txt"]), row(&["notes"]), "{spec:?}");
+    }
+
+    // An explicit dot file is visible without --hidden.
+    let dot = source_args(&tree, &["notes/.hidden/c.org"], false);
+    assert_eq!(names(list(dot, "(fs-files)")), ["notes/.hidden/c.org"]);
+
+    // Deduplication.
+    let directory = names(list(source_args(&tree, &["notes"], true), "(fs-files)"));
+    let mut expected = directory.clone();
+    expected.push("notes/.hidden/c.org".to_string());
+    expected.sort();
+    let merged = source_args(&tree, &["notes", "notes/.hidden/c.org"], true);
+    assert_eq!(names(list(merged, "(fs-files)")), expected);
+
+    let mut twice = source_args(&tree, &["single.org"], false);
+    twice.extend([
+        "--source".to_string(),
+        format!("{}/ref/../single.org", tree.root.display()),
+    ]);
+    assert_eq!(names(list(twice, "(fs-files)")), ["single.org"]);
+
+    let aliased = source_args(&tree, &["notes/alias/b.org", "notes"], true);
+    let listed = names(list(aliased, "(fs-files)"));
+    assert_eq!(
+        listed.iter().filter(|path| path.ends_with("b.org")).count(),
+        1,
+        "{listed:?}"
+    );
+    assert!(listed.contains(&"notes/sub/b.org".to_string()));
+
+    // Configured files keep their meaning: they are not filesystem entries.
+    let reference = config_args(&tree.reference("files-only", &["single.org"], &[], ""));
+    assert_eq!(
+        result_count(&run_json(query_args(&reference, "(fs-files)", &[]))),
+        0
+    );
+}
+
+#[test]
 fn ad_hoc_stored_link_queries_equal_reference_index() {
     let tree = Tree::new("ad-hoc-links");
     let reference = config_args(&tree.reference("links", &[], &[("notes", true)], ""));
