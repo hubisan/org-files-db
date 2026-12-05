@@ -74,7 +74,8 @@ pub(crate) struct AdHocIndexOptions {
     pub(crate) fts: FtsBuild,
     /// Read and parse Org files. `false` builds only filesystem metadata: no
     /// file content is read, so explicit `.org` sources cannot fail and no
-    /// skip warning is written.
+    /// file skip warning is written. Skipped directory entries still warn,
+    /// because the listing is incomplete.
     pub(crate) org_content: bool,
 }
 
@@ -217,6 +218,9 @@ impl<P: OrgParserCore> Indexer<P> {
     /// parsed fails the build; the first one in command-line order is
     /// reported. Every other failed file is skipped with the `rebuild`
     /// warning. Without it, no Org file is read.
+    ///
+    /// An entry below a directory source that cannot be read or stat'ed is
+    /// skipped with the same warning, with or without `org_content`.
     pub(crate) fn build_ad_hoc_index(
         &self,
         config: &Config,
@@ -227,6 +231,7 @@ impl<P: OrgParserCore> Indexer<P> {
             config,
             DiscoveryOptions {
                 internal_paths: InternalPathPolicy::Include,
+                unreadable_entries: UnreadableEntryPolicy::Skip,
             },
         )?;
         if let Some(missing) = sources
@@ -240,7 +245,12 @@ impl<P: OrgParserCore> Indexer<P> {
             )));
         }
 
-        let (files, diagnostics) = if options.org_content {
+        let mut diagnostics = discovery
+            .skipped_entries
+            .into_iter()
+            .map(|(path, source)| skip_entry_diagnostic(path, source))
+            .collect::<Vec<_>>();
+        let (files, file_diagnostics) = if options.org_content {
             self.prepare_ad_hoc_org_files(discovery.files, config, sources)?
         } else {
             (Vec::new(), Vec::new())
@@ -248,7 +258,9 @@ impl<P: OrgParserCore> Indexer<P> {
 
         let mut entries = discovery.filesystem_entries;
         add_explicit_file_entries(&mut entries, sources);
-        let filesystem_entries = read_filesystem_entries(entries)?;
+        let filesystem_entries =
+            read_ad_hoc_filesystem_entries(entries, sources, &mut diagnostics)?;
+        diagnostics.extend(file_diagnostics);
         let schema = SchemaDefinition::new(
             CURRENT_SCHEMA_VERSION,
             matches!(options.fts, FtsBuild::Enabled { .. }),
@@ -272,6 +284,37 @@ impl<P: OrgParserCore> Indexer<P> {
             .map_err(|source| IndexerError::Write(DbWriteError::Transaction { source }))?;
         Ok(AdHocIndex { connection, report })
     }
+}
+
+fn skip_entry_diagnostic(path: PathBuf, source: io::Error) -> IndexDiagnostic {
+    SourceFailure {
+        path: path.clone(),
+        error: IndexerError::Discover { path, source },
+    }
+    .skip_diagnostic()
+}
+
+/// Reads the metadata of each entry like `read_filesystem_entries`, but skips a
+/// discovered entry that cannot be stat'ed with a warning. Named sources must be
+/// delivered, so their failure stays fatal.
+fn read_ad_hoc_filesystem_entries(
+    entries: BTreeMap<PathBuf, DiscoveredFilesystemEntry>,
+    sources: &AdHocSources,
+    diagnostics: &mut Vec<IndexDiagnostic>,
+) -> Result<Vec<FilesystemEntry>, IndexerError> {
+    let mut filesystem_entries = Vec::with_capacity(entries.len());
+    for (path, discovered) in entries {
+        match FilesystemEntry::read(&path, discovered) {
+            Ok(entry) => filesystem_entries.extend(entry),
+            Err(IndexerError::Discover { path, source })
+                if !sources.sources.iter().any(|named| named.canonical == path) =>
+            {
+                diagnostics.push(skip_entry_diagnostic(path, source));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filesystem_entries)
 }
 
 fn explicit_source_error(path: &Path, error: &IndexerError) -> AdHocSourceError {

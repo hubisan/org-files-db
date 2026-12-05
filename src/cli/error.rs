@@ -172,6 +172,8 @@ impl CliError {
             | Self::RestrictionJson(_)
             | Self::InvalidRestriction(_) => "usage",
             Self::Config(_) => "config",
+            // A source path that cannot be read or stat'ed while indexing.
+            Self::Indexer(IndexerError::Discover { .. }) => "io",
             Self::Database(_)
             | Self::DbRead(_)
             | Self::Indexer(_)
@@ -232,7 +234,8 @@ impl CliError {
                 | ConfigError::InvalidExclusionPattern { path, .. },
             )
             | Self::Database(DbError::Open { path, .. } | DbError::CreateDirectory { path, .. })
-            | Self::CanonicalizeDatabasePath { path, .. } => Some(path),
+            | Self::CanonicalizeDatabasePath { path, .. }
+            | Self::Indexer(IndexerError::Discover { path, .. }) => Some(path),
             Self::AdHocSource(error) => Some(&error.path),
             _ => None,
         }

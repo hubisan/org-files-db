@@ -10,6 +10,10 @@ pub(in crate::indexer) struct DiscoveryResult {
     pub(in crate::indexer) indexed_universe: IndexedUniverse,
     pub(in crate::indexer) missing_explicit_files: Vec<PathBuf>,
     pub(in crate::indexer) had_exclusion_match: bool,
+    /// Entries below a configured directory that could not be read or stat'ed,
+    /// keyed by their logical path, with the first error per path. Always empty
+    /// under [`UnreadableEntryPolicy::Fail`].
+    pub(in crate::indexer) skipped_entries: BTreeMap<PathBuf, io::Error>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,9 +37,23 @@ pub(crate) enum InternalPathPolicy {
     Include,
 }
 
+/// What discovery does with an entry below a configured directory that cannot
+/// be read or stat'ed, such as a locked subdirectory or a symlink loop.
+///
+/// There is no default: persistent indexing must fail instead of dropping the
+/// entry's rows, so every caller chooses explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnreadableEntryPolicy {
+    /// Fail discovery with the entry's error.
+    Fail,
+    /// Record the entry in [`DiscoveryResult::skipped_entries`] and continue.
+    Skip,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DiscoveryOptions {
     pub(crate) internal_paths: InternalPathPolicy,
+    pub(crate) unreadable_entries: UnreadableEntryPolicy,
 }
 
 pub(in crate::indexer) fn discover_org_files(
@@ -45,6 +63,7 @@ pub(in crate::indexer) fn discover_org_files(
         config,
         DiscoveryOptions {
             internal_paths: InternalPathPolicy::Exclude,
+            unreadable_entries: UnreadableEntryPolicy::Fail,
         },
     )
 }
@@ -69,6 +88,7 @@ pub(in crate::indexer) fn discover_sources(
     let global_exclusions = ExclusionMatcher::global(&config.discovery);
     indexed_universe.set_global_exclusions(ExclusionMatcher::global(&config.discovery));
     let mut had_exclusion_match = false;
+    let mut skipped_entries = BTreeMap::new();
 
     for file in &config.files {
         if global_exclusions.matches_file(file) {
@@ -136,6 +156,8 @@ pub(in crate::indexer) fn discover_sources(
             globally_excluded_filesystem_files: &mut globally_excluded_filesystem_files,
             globally_excluded_filesystem_symlinks: &mut globally_excluded_filesystem_symlinks,
             had_exclusion_match: &mut had_exclusion_match,
+            unreadable_entries: options.unreadable_entries,
+            skipped_entries: &mut skipped_entries,
             scope_id,
         };
         collector.collect(
@@ -179,6 +201,7 @@ pub(in crate::indexer) fn discover_sources(
         indexed_universe,
         missing_explicit_files,
         had_exclusion_match,
+        skipped_entries,
     })
 }
 
@@ -213,10 +236,27 @@ struct DirectoryCollector<'a> {
     globally_excluded_filesystem_files: &'a mut BTreeSet<PathBuf>,
     globally_excluded_filesystem_symlinks: &'a mut BTreeMap<PathBuf, PathBuf>,
     had_exclusion_match: &'a mut bool,
+    unreadable_entries: UnreadableEntryPolicy,
+    skipped_entries: &'a mut BTreeMap<PathBuf, io::Error>,
     scope_id: usize,
 }
 
 impl DirectoryCollector<'_> {
+    /// Under [`UnreadableEntryPolicy::Skip`], records a `Discover` failure and
+    /// returns `Ok(None)`; any other error, or any error under `Fail`, propagates.
+    fn tolerate<T>(&mut self, result: Result<T, IndexerError>) -> Result<Option<T>, IndexerError> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(IndexerError::Discover { path, source })
+                if self.unreadable_entries == UnreadableEntryPolicy::Skip =>
+            {
+                self.skipped_entries.entry(path).or_insert(source);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn collect(
         &mut self,
         logical_dir: &Path,
@@ -269,16 +309,21 @@ impl DirectoryCollector<'_> {
         collect_org: bool,
         filesystem_visibility: Option<bool>,
     ) -> Result<(), IndexerError> {
-        let mut entries = fs::read_dir(logical_dir)
+        let entries = fs::read_dir(logical_dir)
+            .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
             .map_err(|source| IndexerError::Discover {
                 path: logical_dir.to_path_buf(),
                 source,
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| IndexerError::Discover {
-                path: logical_dir.to_path_buf(),
-                source,
-            })?;
+            });
+        // The source root itself must be delivered, so only directories below it are skipped.
+        let entries = if canonical_dir == self.scan_root {
+            Some(entries?)
+        } else {
+            self.tolerate(entries)?
+        };
+        let Some(mut entries) = entries else {
+            return Ok(());
+        };
         entries.sort_by_key(|entry| entry.path());
 
         for entry in entries {
@@ -298,7 +343,10 @@ impl DirectoryCollector<'_> {
             let file_type = entry.file_type().map_err(|source| IndexerError::Discover {
                 path: path.clone(),
                 source,
-            })?;
+            });
+            let Some(file_type) = self.tolerate(file_type)? else {
+                continue;
+            };
 
             let followed_metadata = if file_type.is_symlink() {
                 match fs::metadata(&path) {
@@ -316,10 +364,11 @@ impl DirectoryCollector<'_> {
                         continue;
                     }
                     Err(source) => {
-                        return Err(IndexerError::Discover {
+                        self.tolerate::<()>(Err(IndexerError::Discover {
                             path: path.clone(),
                             source,
-                        });
+                        }))?;
+                        continue;
                     }
                 }
             } else {
@@ -381,12 +430,16 @@ impl DirectoryCollector<'_> {
             return Ok(());
         }
         let canonical_path = if org_source {
-            canonicalize_existing_file(path)?
-        } else if let Some(canonical) =
-            canonicalize_filesystem_entry(path, canonical_child, symlink)?
-        {
-            canonical
+            self.tolerate(canonicalize_existing_file(path))?
         } else {
+            self.tolerate(canonicalize_filesystem_entry(
+                path,
+                canonical_child,
+                symlink,
+            ))?
+            .flatten()
+        };
+        let Some(canonical_path) = canonical_path else {
             return Ok(());
         };
         let filesystem_visibility = filesystem_visibility
@@ -457,12 +510,16 @@ impl DirectoryCollector<'_> {
             return Ok(());
         }
         let canonical_path = if collect_org {
-            canonicalize_existing_dir(path)?
-        } else if let Some(canonical) =
-            canonicalize_filesystem_entry(path, canonical_child, symlink)?
-        {
-            canonical
+            self.tolerate(canonicalize_existing_dir(path))?
         } else {
+            self.tolerate(canonicalize_filesystem_entry(
+                path,
+                canonical_child,
+                symlink,
+            ))?
+            .flatten()
+        };
+        let Some(canonical_path) = canonical_path else {
             return Ok(());
         };
         let filesystem_visibility = filesystem_visibility
@@ -705,6 +762,116 @@ exclude = ["alternate/local.txt"]
         }
     }
 
+    /// Sets `mode` on `path` and reports whether the directory became unreadable;
+    /// root ignores modes.
+    fn lock_directory(path: &Path, mode: u32) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        let probe = fs::read_dir(path).and_then(|entries| {
+            entries
+                .map(|entry| entry.and_then(|entry| fs::symlink_metadata(entry.path())))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        if probe.is_ok() {
+            eprintln!(
+                "note: {} stays readable (running as root?); skipping that case",
+                path.display()
+            );
+        }
+        probe.is_err()
+    }
+
+    #[test]
+    fn unreadable_entries_below_a_directory_follow_the_policy() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = TestDir::new("discovery-unreadable-entries");
+        let root = fixture.path().join("root");
+        write_file(&root.join("a.org"), "* A\n");
+        write_file(&root.join("sub/b.org"), "* B\n");
+        write_file(&root.join("locked/c.org"), "* C\n");
+        write_file(&root.join("listed/e.org"), "* E\n");
+        symlink("loop.org", root.join("loop.org")).unwrap();
+        symlink("self", root.join("sub/self")).unwrap();
+        // Restores the modes before `fixture` removes the tree, also when an assertion fails.
+        struct Unlock(Vec<PathBuf>);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        let _unlock = Unlock(vec![root.join("locked"), root.join("listed")]);
+        // `locked` cannot be listed; `listed` can be listed but its entries cannot be stat'ed.
+        let locked = lock_directory(&root.join("locked"), 0o000);
+        let listed = lock_directory(&root.join("listed"), 0o644);
+        let config_path = fixture.path().join("config.toml");
+        write_file(
+            &config_path,
+            "[[dirs]]\npath = \"root\"\nrecursive = true\n",
+        );
+        let config = Config::load_from_file(config_path).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+        let discover = |unreadable_entries| {
+            discover_sources(
+                &config,
+                DiscoveryOptions {
+                    internal_paths: InternalPathPolicy::Exclude,
+                    unreadable_entries,
+                },
+            )
+        };
+
+        let discovery = discover(UnreadableEntryPolicy::Skip).unwrap();
+        let expected_files = [
+            Some("a.org"),
+            (!listed).then_some("listed/e.org"),
+            (!locked).then_some("locked/c.org"),
+            Some("sub/b.org"),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|relative| canonical_root.join(relative))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            discovery
+                .files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect::<Vec<_>>(),
+            expected_files
+        );
+        let mut expected_skips = Vec::new();
+        if listed {
+            expected_skips.push(root.join("listed/e.org"));
+        }
+        if locked {
+            expected_skips.push(root.join("locked"));
+        }
+        expected_skips.extend([root.join("loop.org"), root.join("sub/self")]);
+        assert_eq!(
+            discovery
+                .skipped_entries
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            expected_skips
+        );
+        // A skipped directory keeps its own entry; only its contents are missing.
+        assert!(discovery
+            .filesystem_entries
+            .contains_key(&canonical_root.join("locked")));
+
+        let error = discover(UnreadableEntryPolicy::Fail)
+            .err()
+            .expect("an unreadable entry should fail discovery");
+        let first = expected_skips.first().unwrap();
+        assert!(
+            matches!(&error, IndexerError::Discover { path, .. } if path == first),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn discovery_without_internal_path_exclusions_lists_database_files() {
         let fixture = TestDir::new("discovery-internal-paths");
@@ -732,6 +899,7 @@ path = "root"
                 &config,
                 DiscoveryOptions {
                     internal_paths: policy,
+                    unreadable_entries: UnreadableEntryPolicy::Fail,
                 },
             )
             .unwrap();

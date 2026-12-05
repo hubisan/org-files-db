@@ -82,6 +82,16 @@ warning: /path/to/file.org: skipped: file is not valid UTF-8
 
 The command still exits with code ~0~. The exit codes below have no class for a partial success, so callers must read stderr to detect skipped files. Because ~rebuild~ replaces all indexed rows, a file that was indexed earlier and is skipped now disappears from the index. ~watch~ keeps its last good rows instead.
 
+** Unreadable directories and entries
+
+A directory or entry inside a configured directory that cannot be read or stat'ed, for example because permission is denied or a symlink points to itself, fails the rebuild with exit code ~1~ and error kind ~io~. The error names the path:
+
+#+begin_example
+failed to discover Org files under /path/to/notes/locked: Permission denied (os error 13)
+#+end_example
+
+With ~--error-format json~ the path is also in the ~path~ field. Nothing is written and the existing index stays unchanged: skipping the entry would delete the rows of everything below it.
+
 ** Source-root identity
 
 The index stores identity evidence for configured directory roots. This protects automatic reconciliation from an unexpected directory replacement.
@@ -693,7 +703,7 @@ orgfdb query --source ~/Downloads --recursive '(fs-files (extension "pdf"))'
 
 Heading body text is always stored, so ~has-text~ works whatever the configuration says. A ~query --source~ index has no full-text index (see [[*Searching ad-hoc sources][~search --source~]]) and no link resolution. Discovery excludes no database files, SQLite sidecars or presentation caches: a file named ~org-files-db.sqlite~ inside a source directory is an ordinary file there.
 
-Filesystem queries (~fs-files~, ~fs-dirs~) skip Org parsing and read no Org file content: they build only the filesystem metadata, a bad ~.org~ file gives no warning, and an unreadable or invalid explicit ~.org~ source does not fail them. Their results equal those of a parsed run.
+Filesystem queries (~fs-files~, ~fs-dirs~) skip Org parsing and read no Org file content: they build only the filesystem metadata, a bad ~.org~ file gives no warning, and an unreadable or invalid explicit ~.org~ source does not fail them. Their results equal those of a parsed run. A directory or entry that cannot be read or stat'ed still gives a warning there (see [[*Errors][Errors]]).
 
 The command writes no file. The configured database and the presentation-view cache are neither opened nor created, and SQLite keeps its temporary storage in memory.
 
@@ -717,6 +727,7 @@ An explicit file that is not parsed as Org cannot fail: it is listed in ~fs-file
 - When the query targets ~headings~, ~files~ or ~links~, an explicit ~.org~ file fails with ~io~ when it cannot be read or changes while it is read, and with ~source-invalid~ when it is not valid UTF-8 or cannot be parsed.
 - Both errors carry the absolute path of the named source, resolved lexically against the current working directory without following symlinks, and use the cause text of the ~rebuild~ warning, for example ~/path/to/file.org: file is not valid UTF-8~.
 - When the query targets ~headings~, ~files~ or ~links~, a discovered file with any of these problems is skipped with the ~rebuild~ warning on stderr (see [[*Unreadable or unparsable files][Unreadable or unparsable files]]), and the query succeeds.
+- A discovered directory or entry below a source directory that cannot be read or stat'ed, for example because permission is denied or a symlink points to itself, is skipped with ~warning: <path>: skipped: <cause>~ on stderr, and the query succeeds with the readable rest. This applies to every target, ~fs-files~ and ~fs-dirs~ included, because their listing is incomplete. A skipped directory is still listed in ~fs-dirs~; only its contents are missing. With ~--error-format json~ the warning is ~{"warning":{"message":"skipped: <cause>","path":"<path>"}}~. ~rebuild~ fails instead (see [[*Unreadable directories and entries][Unreadable directories and entries]]). The warning path is the path as found below the source directory; an entry that is listed but cannot be stat'ed is shown with its resolved path. A named source directory that can be listed but not entered counts as read: the run succeeds, and each entry in it is skipped with a warning.
 
 The first failure wins and exactly one error is written, also with ~--error-format json~. The order is: Clap usage errors, configuration errors, query parsing and validation including the link rule, explicit sources in command-line order, then explicit file content, which only Org targets read.
 
@@ -885,18 +896,18 @@ With ~json~, an error is written to standard error as exactly one line of JSON, 
 
 - ~kind~ is a stable kebab-case string from the list below.
 - ~message~ is the human-readable text, the same as in text mode. Its wording is not part of the contract.
-- ~path~ is optional and present for config errors and for database open or path errors. Consumers must ignore unknown fields.
+- ~path~ is optional and present for config errors, for database open or path errors, for ad-hoc source errors and for source paths that ~rebuild~ cannot read or stat. Consumers must ignore unknown fields.
 
 ** Error kinds
 
 - ~usage~: invalid arguments, including Clap usage errors (exit code ~2~), invalid presentation specs, and unreadable or invalid ~--restrict-files-json~ input.
 - ~config~: the config file is missing, unreadable or invalid.
-- ~database~: the database cannot be opened, read or migrated, an index run failed, or the index state or schema is unsupported.
+- ~database~: the database cannot be opened, read or migrated, an index run failed in the database, or the index state or schema is unsupported.
 - ~index-not-trusted~: indexed ~search~ (without ~--source~) cannot use the FTS index because it is missing, untrusted, incompatible or was built without body text. Run ~orgfdb rebuild~.
 - ~search-disabled~: indexed ~search~ (without ~--source~) was run while ~[search].fts5_enabled~ is false.
 - ~query-invalid~: a structural query or an FTS5 search expression does not parse or validate, or an ad-hoc query needs link resolution.
 - ~stale-index~: ~query~ was run with ~--expect-database-id~ or ~--expect-generation~ and the committed index state differs. Reload the ids from a fresh response.
-- ~io~: a filesystem, output, watcher or watcher-control socket error, including an ad-hoc source that is missing, inaccessible or unreadable.
+- ~io~: a filesystem, output, watcher or watcher-control socket error, including an ad-hoc source that is missing, inaccessible or unreadable, and a path that cannot be read or stat'ed while indexing configured sources.
 - ~source-invalid~: an explicit ad-hoc ~.org~ source is not valid UTF-8 or cannot be parsed.
 - ~internal~: a failure that should not happen, such as a rendering or presentation build error. Report it as a bug.
 

@@ -4,7 +4,7 @@ use super::{
     ChangePlanningOptions, ChangePlanningResult, DiscoveredOrgFile, DiscoveryOptions, FileMetadata,
     FileSnapshotReader, FtsBuild, IndexInvalidationSet, IndexedFile, Indexer, IndexerError,
     InternalPathPolicy, PersistedFileSnapshot, PlannedCurrentFile, PlanningScope, RebuildOptions,
-    SourceWriteOptions,
+    SourceWriteOptions, UnreadableEntryPolicy,
 };
 use crate::test_support::{write_file, TestDir};
 use crate::{
@@ -5269,6 +5269,7 @@ fn shared_source_write_builds_queryable_in_memory_index() {
         &config,
         DiscoveryOptions {
             internal_paths: InternalPathPolicy::Include,
+            unreadable_entries: UnreadableEntryPolicy::Fail,
         },
     )
     .expect("discovery should succeed");

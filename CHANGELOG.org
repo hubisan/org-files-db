@@ -4,6 +4,7 @@ This file records completed changes.
 
 * Unreleased
 
+- =CHANGED= Unreadable directories and entries in directory sources (#154). Ad-hoc ~query --source~ and ~search --source~ runs skip a discovered directory or entry that cannot be read or stat'ed, such as a locked subdirectory or a symlink loop, with ~warning: <path>: skipped: <cause>~ and return the readable rest, for every target including ~fs-files~ and ~fs-dirs~; a named ~--source~ that cannot be read still fails with ~io~. ~rebuild~ still fails on such an entry and leaves the index unchanged, but now with error kind ~io~ and the path in the JSON ~path~ field instead of ~database~. Every discovery failure of ~rebuild~ and ad-hoc runs, including an unreadable configured file or directory, now reports kind ~io~ with its path; the message text is unchanged, and ~watch~ is unchanged.
 - =ADDED= Ad-hoc ~fs-files~ lists every file named by ~--source~, whatever its extension, once and visible even as a dot file; its parent directory is not listed (#149).
 - =CHANGED= Ad-hoc ~fs-files~ and ~fs-dirs~ queries skip Org parsing and read no Org file content, so large trees list fast and bad ~.org~ files neither warn nor fail them (#150).
 - =ADDED= Ad-hoc full-text search (#152): ~orgfdb search --source PATH... [--recursive]~ builds the word index with body text in memory, and the trigram index only for ~--substring~; ~[search]~ settings never apply, and sources, errors, ~--config~ and isolation are as for ~query --source~.
