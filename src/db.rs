@@ -114,7 +114,6 @@ pub(crate) fn open_in_memory_database() -> Result<Connection, DbError> {
     open_in_memory_database_with_schema(&SchemaDefinition::default())
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by ad-hoc queries (#145).
 pub(crate) fn open_in_memory_database_with_schema(
     schema: &SchemaDefinition,
 ) -> Result<Connection, DbError> {

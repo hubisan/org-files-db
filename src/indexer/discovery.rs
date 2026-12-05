@@ -30,7 +30,6 @@ pub(in crate::indexer) enum ScanRootKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InternalPathPolicy {
     Exclude,
-    #[cfg_attr(not(test), allow(dead_code))] // Used by ad-hoc queries (#145).
     Include,
 }
 

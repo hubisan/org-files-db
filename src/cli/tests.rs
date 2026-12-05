@@ -25,6 +25,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod ad_hoc;
+
 fn seed_single_heading_tag(
     connection: &Connection,
     file_id: i64,
@@ -522,11 +524,15 @@ fn parses_rebuild_and_headings_arguments() {
             presentation_spec_json,
             expect_database_id,
             expect_generation,
+            source,
+            recursive,
             config,
             query,
         } => {
             assert!(format.json);
             assert!(!hidden);
+            assert!(source.is_empty());
+            assert!(!recursive);
             assert_eq!(expect_database_id, None);
             assert_eq!(expect_generation, None);
             assert_eq!(format.selected(), CliQueryOutputFormat::Json);

@@ -719,7 +719,7 @@ fn absolute_base_dir(path: &Path) -> PathBuf {
     normalize_syntactic_path(current_dir.join(path))
 }
 
-fn absolute_syntactic_path(path: PathBuf) -> PathBuf {
+pub(crate) fn absolute_syntactic_path(path: PathBuf) -> PathBuf {
     let normalized = normalize_syntactic_path(path);
     if normalized.is_absolute() {
         normalized

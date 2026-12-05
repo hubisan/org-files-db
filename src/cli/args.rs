@@ -125,15 +125,29 @@ pub(super) enum Command {
         #[arg(
             long,
             value_name = "ID",
+            conflicts_with = "source",
             help = "Fail with a stale-index error unless the committed database id matches"
         )]
         expect_database_id: Option<String>,
         #[arg(
             long,
             value_name = "N",
+            conflicts_with = "source",
             help = "Fail with a stale-index error unless the committed generation matches"
         )]
         expect_generation: Option<i64>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Index PATH (Org file or directory) in memory instead of using the database; repeatable"
+        )]
+        source: Vec<PathBuf>,
+        #[arg(
+            long,
+            requires = "source",
+            help = "Also index subdirectories of directory sources"
+        )]
+        recursive: bool,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(

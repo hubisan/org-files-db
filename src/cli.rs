@@ -19,6 +19,7 @@ use crate::{
     watcher_cli::run_watch_command,
 };
 
+mod ad_hoc;
 mod args;
 mod error;
 mod listing;
@@ -28,6 +29,7 @@ mod search;
 mod tests;
 mod view;
 
+use ad_hoc::{run_ad_hoc_query, AdHocQuery};
 use args::{Cli, CliOutputFormat, CliQueryOutputFormat, Command};
 use clap::Parser;
 use error::{CliError, ErrorFormat};
@@ -171,6 +173,8 @@ where
             presentation_spec_json,
             expect_database_id,
             expect_generation,
+            source,
+            recursive,
             config,
             query,
         } => {
@@ -191,6 +195,33 @@ where
                 restricted_file_paths,
                 show_hidden: hidden,
             };
+            if !source.is_empty() {
+                let spec = match output_format {
+                    CliQueryOutputFormat::Json => None,
+                    CliQueryOutputFormat::PresentationJson => {
+                        Some(presentation_spec.as_ref().ok_or_else(|| {
+                            CliError::InvalidPresentationUsage(
+                                "--format presentation-json requires --presentation-spec-json"
+                                    .to_string(),
+                            )
+                        })?)
+                    }
+                };
+                return run_ad_hoc_query(
+                    AdHocQuery {
+                        query: &query,
+                        output,
+                        includes: &include,
+                        config_path: config.as_deref(),
+                        selection,
+                        spec,
+                        sources: &source,
+                        recursive,
+                    },
+                    error_format,
+                    writer,
+                );
+            }
             match output_format {
                 CliQueryOutputFormat::Json => {
                     let response = query_response_with_restriction(

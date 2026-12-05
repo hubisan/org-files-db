@@ -527,6 +527,15 @@ impl PresentationSpec {
         Ok(())
     }
 
+    /// The first displayed or sort column that reads link resolution results.
+    pub fn link_resolution_column(&self) -> Option<PresentationColumn> {
+        self.columns
+            .iter()
+            .map(|column| column.name)
+            .chain(self.sort.iter().map(|sort| sort.column))
+            .find(|column| column.requires_link_resolution())
+    }
+
     pub fn validate_for_query_target(
         &self,
         target: QueryTarget,
@@ -1245,6 +1254,11 @@ pub enum PresentationColumn {
 }
 
 impl PresentationColumn {
+    /// Whether the column reads link resolution results.
+    pub const fn requires_link_resolution(self) -> bool {
+        matches!(self, Self::ResolutionStatus | Self::TargetOutlinePath)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Title => "title",

@@ -64,7 +64,7 @@ The watcher runs in the foreground. Press ~Ctrl-C~ to stop it.
 
 - ~orgfdb rebuild~ creates or refreshes the complete configured index.
 - ~orgfdb watch~ monitors configured inputs and applies incremental updates.
-- ~orgfdb query~ runs structural queries against the existing database.
+- ~orgfdb query~ runs structural queries against the existing database, or with ~--source~ against files and directories that are not indexed.
 - ~orgfdb search~ runs SQLite FTS5 search against the trusted search index.
 - ~orgfdb headings~ prints stored heading rows for inspection.
 - ~orgfdb links~ prints stored link rows for inspection.
@@ -107,6 +107,13 @@ orgfdb query \
   --config ./org-files-db.toml \
   --include path \
   '(headings (todo "NEXT"))'
+#+end_src
+
+Query Org files and directories that are not in the index. ~--source~ indexes them in memory for this one query; it needs no configuration file or database and writes no file. Links are not resolved, so queries that need link resolution are rejected. See [[./docs/cli.org][docs/cli.org]].
+
+#+begin_src shell
+orgfdb query --source ~/Downloads/notes.org '(headings (todo "NEXT"))'
+orgfdb query --source ~/projects/foo --recursive '(headings (has-text "sqlite"))'
 #+end_src
 
 Read [[./docs/reference/query-language.org][Structural Query Language]] for the complete query syntax.

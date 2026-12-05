@@ -44,6 +44,7 @@ use crate::{
     },
 };
 
+mod ad_hoc;
 mod candidate;
 mod discovery;
 mod filesystem;
@@ -55,12 +56,14 @@ mod source_load;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use self::ad_hoc::*;
 pub(crate) use self::candidate::{CandidatePathNormalizer, CandidatePathResolution};
 use self::discovery::*;
 use self::filesystem::*;
 pub(crate) use self::plan::*;
 use self::rows::*;
 use self::snapshot::*;
+pub(crate) use self::source_load::FtsBuild;
 use self::source_load::*;
 
 #[derive(Debug)]

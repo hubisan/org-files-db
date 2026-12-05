@@ -3,7 +3,7 @@ use std::{error::Error, fmt, io, path::PathBuf};
 use crate::{
     config::ConfigError,
     db::{DbError, IndexStateReadError},
-    indexer::IndexerError,
+    indexer::{AdHocSourceError, AdHocSourceErrorKind, IndexerError},
     presentation::{PresentationBuildError, PresentationSpecError},
     presentation_view::ViewControlClientError,
     presentation_view_cache::{PresentationViewCachePathError, PresentationViewCacheReadError},
@@ -105,6 +105,13 @@ pub(super) enum CliError {
         actual_database_id: String,
         actual_generation: i64,
     },
+    /// A source named with `--source` cannot be delivered.
+    AdHocSource(AdHocSourceError),
+    /// An ad-hoc query needs link resolution; `subject` names the predicate,
+    /// include or column.
+    LinkResolutionUnavailable {
+        subject: String,
+    },
     Json(serde_json::Error),
     Io(io::Error),
 }
@@ -143,6 +150,8 @@ impl CliError {
             | Self::PresentationSnapshot { .. }
             | Self::InvalidHeadingPath { .. }
             | Self::StaleIndex { .. }
+            | Self::AdHocSource(_)
+            | Self::LinkResolutionUnavailable { .. }
             | Self::Json(_)
             | Self::Io(_) => 1,
         }
@@ -187,7 +196,12 @@ impl CliError {
                 | SearchError::InvalidExpression { .. },
             )
             | Self::QueryParse(_)
-            | Self::QueryValidate(_) => "query-invalid",
+            | Self::QueryValidate(_)
+            | Self::LinkResolutionUnavailable { .. } => "query-invalid",
+            Self::AdHocSource(error) => match error.kind {
+                AdHocSourceErrorKind::Io => "io",
+                AdHocSourceErrorKind::Invalid => "source-invalid",
+            },
             Self::Search(SearchError::Inspect { .. } | SearchError::Execute { .. }) => "database",
             Self::Io(_)
             | Self::CanonicalizeDatabasePath { .. }
@@ -219,6 +233,7 @@ impl CliError {
             )
             | Self::Database(DbError::Open { path, .. } | DbError::CreateDirectory { path, .. })
             | Self::CanonicalizeDatabasePath { path, .. } => Some(path),
+            Self::AdHocSource(error) => Some(&error.path),
             _ => None,
         }
     }
@@ -319,6 +334,11 @@ impl fmt::Display for CliError {
                 }
                 write!(f, "{}", mismatches.join("; "))
             }
+            Self::AdHocSource(source) => write!(f, "{source}"),
+            Self::LinkResolutionUnavailable { subject } => write!(
+                f,
+                "{subject} needs link resolution, which is not available with --source"
+            ),
             Self::Json(source) => write!(f, "failed to render JSON output: {source}"),
             Self::Io(source) => write!(f, "failed to write CLI output: {source}"),
         }
@@ -356,7 +376,9 @@ impl Error for CliError {
             Self::InvalidRestriction(_)
             | Self::InvalidPresentationUsage(_)
             | Self::InvalidPresentationViewUsage(_)
-            | Self::StaleIndex { .. } => None,
+            | Self::StaleIndex { .. }
+            | Self::LinkResolutionUnavailable { .. } => None,
+            Self::AdHocSource(source) => Some(source),
             Self::InvalidHeadingPath { source, .. } => Some(source),
             Self::Json(source) => Some(source),
             Self::Io(source) => Some(source),
