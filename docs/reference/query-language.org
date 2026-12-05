@@ -1,9 +1,15 @@
 #+TITLE: Structural Query Language
 #+STARTUP: showall
 
-~orgfdb query~ uses a small Lisp-like language for structural queries over indexed Org data and filesystem metadata. A query names a target, for example ~headings~, and an expression that filters the target.
+~orgfdb query~ uses a small Lisp-like language for structural queries over indexed Org data and filesystem metadata. This document describes the current implemented language. It does not describe presentation output or FTS5 search.
 
-This document describes the current implemented language. It does not describe presentation output or FTS5 search.
+A query has three kinds of parts:
+
+- *Target*: the kind of result, for example ~headings~, ~files~ or ~links~. It is the outer form of the query.
+- *Predicate*: a condition that each result must meet, for example ~(todo "NEXT")~. ~and~, ~or~ and ~not~ combine predicates.
+- *Option*: a keyword and a value after the arguments of a predicate. It changes how the predicate matches, for example ~:exact t~.
+
+In ~(headings (title "Report" :exact t))~, ~headings~ is the target, ~title~ is a predicate with the argument ~"Report"~, and ~:exact t~ is an option.
 
 * Contents
 :PROPERTIES:
@@ -11,11 +17,11 @@ This document describes the current implemented language. It does not describe p
 :END:
 
 - [[#quick-examples][Quick examples]]
-- [[#basic-grammar][Basic grammar]]
+- [[#syntax][Syntax]]
 - [[#targets][Targets]]
 - [[#predicates][Predicates]]
 - [[#options][Options]]
-- Details: [[#boolean-expressions][Boolean expressions]], [[#nested-queries][Nested queries]], [[#common-text-options][Common text options]], [[#tag-matching][Tag matching]], [[#property-matching][Property matching]], [[#keyword-matching][Keyword matching]], [[#heading-predicates][Heading predicates]], [[#outline-path-predicates][Outline path predicates]], [[#timestamp-predicates][Timestamp predicates]], [[#date-and-time-values][Date and time values]], [[#hierarchy-predicates][Hierarchy predicates]], [[#link-relation-predicates-on-headings-and-files][Link relation predicates]], [[#link-predicates][Link predicates]], [[#file-target-predicates][File-target predicates]], [[#root-and-file-semantics][Root and file semantics]], [[#query-output-and-includes][Query output and includes]], [[#file-restrictions][File restrictions]], [[#error-behavior][Error behavior]]
+- [[#details][Details]]
 
 * Quick examples
 :PROPERTIES:
@@ -45,38 +51,32 @@ This document describes the current implemented language. It does not describe p
 (fs-dirs (name "projects"))                                   ; directories by name
 #+end_src
 
-A bare heading predicate is shorthand for a ~headings~ query. Run a query with ~orgfdb query~ and quote it for the shell:
+Run a query with ~orgfdb query~ and quote it for the shell:
 
 #+begin_src shell
 orgfdb query '(headings (not (done)))'
 #+end_src
 
-* Basic grammar
+* Syntax
 :PROPERTIES:
-:CUSTOM_ID: basic-grammar
+:CUSTOM_ID: syntax
 :END:
 
-The main forms are:
+A query is one target with at most one expression. An expression is a predicate, or predicates combined with ~and~, ~or~ and ~not~:
 
 #+begin_src text
-(headings EXPR?)
-(links EXPR?)
-(files EXPR?)
-(fs-files EXPR?)
-(fs-dirs EXPR?)
-
+(TARGET EXPR?)
 (and EXPR...)
 (or EXPR...)
 (not EXPR)
-
-(predicate ARG... :option VALUE...)
+(PREDICATE ARG... :OPTION VALUE...)
 #+end_src
 
-Strings use double quotes. Integers are bare numeric values.
-
-Boolean option values use ~t~ or ~nil~. Keyword values use forms such as ~:any~ or ~:all~.
-
-Quote the complete query expression in a normal shell. This prevents the shell from interpreting parentheses and spaces.
+- ~TARGET~ is ~headings~, ~files~, ~links~, ~fs-files~ or ~fs-dirs~.
+- Strings use double quotes. Integers are bare numbers.
+- Option values are ~t~ or ~nil~, or keywords such as ~:any~ or ~:all~.
+- A predicate without a target is a ~headings~ query: ~(todo "NEXT")~ is the same as ~(headings (todo "NEXT"))~.
+- In a shell, quote the complete query. Then the shell does not interpret parentheses and spaces.
 
 * Targets
 :PROPERTIES:
@@ -196,7 +196,14 @@ Each name links to its details.
 | ~:match~              | ~:any~, ~:all~                       | Match any or all [[#tag-matching][tags]]. The default is ~:any~                                      |
 | ~:from~, ~:to~, ~:on~ | [[#date-and-time-values][Dates, datetimes, today, day offsets]] | Limit [[#timestamp-predicates][timestamp predicates]]                                                        |
 
-* Boolean expressions
+* Details
+:PROPERTIES:
+:CUSTOM_ID: details
+:END:
+
+The sections below describe each part of the language. The tables above link to them.
+
+** Boolean expressions
 :PROPERTIES:
 :CUSTOM_ID: boolean-expressions
 :END:
@@ -221,7 +228,7 @@ Each name links to its details.
 
 Boolean expressions work inside the active target domain.
 
-* Nested queries
+** Nested queries
 :PROPERTIES:
 :CUSTOM_ID: nested-queries
 :END:
@@ -238,14 +245,14 @@ A nested query filters related indexed objects. The outer query still controls t
 
 Invalid nested targets are validation errors.
 
-* Common text options
+** Common text options
 :PROPERTIES:
 :CUSTOM_ID: common-text-options
 :END:
 
 Several text predicates support these options.
 
-** ~:exact~
+*** ~:exact~
 :PROPERTIES:
 :CUSTOM_ID: exact
 :END:
@@ -267,7 +274,7 @@ For most text predicates, ~:exact t~ requires one text argument. ~outline-sequen
 
 Do not combine ~:exact t~ with ~:regexp t~.
 
-** ~:regexp~
+*** ~:regexp~
 :PROPERTIES:
 :CUSTOM_ID: regexp
 :END:
@@ -294,7 +301,7 @@ Regular-expression matching requires backend regexp support. Matching is case-se
 
 The old ~tags-regexp~ operator is not supported. Use ~(tags "PATTERN" :regexp t)~.
 
-* Tag matching
+** Tag matching
 :PROPERTIES:
 :CUSTOM_ID: tag-matching
 :END:
@@ -336,7 +343,7 @@ Examples:
 
 The parser normalizes that alias before semantic validation.
 
-* Property matching
+** Property matching
 :PROPERTIES:
 :CUSTOM_ID: property-matching
 :END:
@@ -374,7 +381,7 @@ Examples:
 (property "LOCAL_ONLY" :inherit nil)
 #+end_src
 
-* Keyword matching
+** Keyword matching
 :PROPERTIES:
 :CUSTOM_ID: keyword-matching
 :END:
@@ -405,14 +412,14 @@ Examples:
 (keyword "CATEGORY" "^work" :regexp t)
 #+end_src
 
-* Heading predicates
+** Heading predicates
 :PROPERTIES:
 :CUSTOM_ID: heading-predicates
 :END:
 
 The following predicates are valid on ~headings~ unless another target is listed.
 
-** ~todo~
+*** ~todo~
 :PROPERTIES:
 :CUSTOM_ID: todo
 :END:
@@ -432,7 +439,7 @@ With arguments, it matches any listed stored TODO keyword. Keyword comparison is
 (todo "NEXT" "PLAN")
 #+end_src
 
-** ~done~
+*** ~done~
 :PROPERTIES:
 :CUSTOM_ID: done
 :END:
@@ -445,7 +452,7 @@ Syntax:
 
 ~done~ matches headings whose stored TODO type is ~closed~.
 
-** ~title~
+*** ~title~
 :PROPERTIES:
 :CUSTOM_ID: title
 :END:
@@ -464,7 +471,7 @@ A title query can also match the synthetic file-root title. Such a result has ~k
 (title "Query Engine" :exact t)
 #+end_src
 
-** ~has-text~
+*** ~has-text~
 :PROPERTIES:
 :CUSTOM_ID: has-text
 :END:
@@ -484,7 +491,7 @@ The database must contain body text. Rebuild with body indexing enabled before y
 (has-text "TODO|FIXME" :regexp t)
 #+end_src
 
-** ~level~
+*** ~level~
 :PROPERTIES:
 :CUSTOM_ID: level
 :END:
@@ -509,7 +516,7 @@ Examples:
 
 The synthetic file root uses level ~0~.
 
-** ~id~
+*** ~id~
 :PROPERTIES:
 :CUSTOM_ID: id
 :END:
@@ -536,7 +543,7 @@ The id is the ~id~ field of the normal query result. In a ~headings~ query it is
 
 Database ids are only valid for one database generation. A client that loads objects by id passes ~--expect-database-id~ and ~--expect-generation~ to ~orgfdb query~ so that a changed index fails with ~stale-index~ instead of returning other objects. Read [[../cli.org][CLI Reference]].
 
-** ~priority~
+*** ~priority~
 :PROPERTIES:
 :CUSTOM_ID: priority
 :END:
@@ -565,7 +572,7 @@ Examples:
 (priority > "B")
 #+end_src
 
-** File metadata predicates
+*** File metadata predicates
 :PROPERTIES:
 :CUSTOM_ID: file-metadata-predicates
 :END:
@@ -580,7 +587,7 @@ These predicates work on ~headings~ and ~files~:
 
 They are not direct predicates on the ~links~ target. Use a nested ~source~ file query for link source files.
 
-*** ~file-name~
+**** ~file-name~
 
 #+begin_src lisp
 (file-name STRING... :regexp t|nil :exact t|nil)
@@ -588,7 +595,7 @@ They are not direct predicates on the ~links~ target. Use a nested ~source~ file
 
 This predicate matches the containing file name.
 
-*** ~file-path~
+**** ~file-path~
 
 #+begin_src lisp
 (file-path STRING... :regexp t|nil :exact t|nil)
@@ -602,7 +609,7 @@ This expansion does not invoke a shell. It does not canonicalize the query value
 
 Named-user forms such as ~~alice/~ are not supported.
 
-*** ~file-dir~
+**** ~file-dir~
 
 #+begin_src lisp
 (file-dir STRING... :regexp t|nil :exact t|nil)
@@ -610,7 +617,7 @@ Named-user forms such as ~~alice/~ are not supported.
 
 This predicate matches the containing directory path. It uses the same leading-home expansion rule as ~file-path~.
 
-*** ~file-title~
+**** ~file-title~
 
 #+begin_src lisp
 (file-title STRING... :regexp t|nil :exact t|nil)
@@ -620,7 +627,7 @@ This predicate matches the effective file title.
 
 On a heading query, it filters real headings by their containing file. It can also match the synthetic root object in that heading domain.
 
-*** ~file-modified~
+**** ~file-modified~
 
 #+begin_src lisp
 (file-modified :from DATE :to DATE :on DATE)
@@ -630,14 +637,14 @@ At least one date option is required. This predicate matches the persisted file 
 
 It works on ~headings~ and ~files~.
 
-* Outline path predicates
+** Outline path predicates
 :PROPERTIES:
 :CUSTOM_ID: outline-path-predicates
 :END:
 
 The complete heading path starts with the synthetic file-root title.
 
-** ~outline-contains~
+*** ~outline-contains~
 
 Syntax:
 
@@ -651,7 +658,7 @@ Every supplied argument must match some component in the complete path. The comp
 
 This predicate has no ~:exact~ option.
 
-** ~outline-sequence~
+*** ~outline-sequence~
 
 Syntax:
 
@@ -663,7 +670,7 @@ The supplied arguments must match a contiguous sequence of path components in or
 
 ~:exact t~ requires exact component matches. ~:regexp t~ applies each pattern to its corresponding component.
 
-* Timestamp predicates
+** Timestamp predicates
 :PROPERTIES:
 :CUSTOM_ID: timestamp-predicates
 :END:
@@ -682,19 +689,19 @@ They accept ~:from~, ~:to~, and ~:on~.
 
 All timestamp predicates except ~file-modified~ can omit all three options. With no bounds, they test for the relevant stored timestamp presence.
 
-** Generic timestamps
+*** Generic timestamps
 
 ~ts~ matches any stored timestamp row for the heading.
 
 ~ts-active~ matches active timestamp rows only. ~ts-inactive~ matches inactive timestamp rows only.
 
-** Planning timestamps
+*** Planning timestamps
 
 ~scheduled~, ~deadline~, and ~closed~ match their corresponding persisted planning values.
 
 ~planning~ matches any stored ~scheduled~, ~deadline~, or ~closed~ value.
 
-* Date and time values
+** Date and time values
 :PROPERTIES:
 :CUSTOM_ID: date-and-time-values
 :END:
@@ -736,7 +743,7 @@ Examples:
 (file-modified :from -7 :to today)
 #+end_src
 
-* Hierarchy predicates
+** Hierarchy predicates
 :PROPERTIES:
 :CUSTOM_ID: hierarchy-predicates
 :END:
@@ -745,7 +752,7 @@ Hierarchy predicates work on ~headings~ and stay within one indexed file.
 
 Each predicate accepts no nested query or one explicit ~headings~ query.
 
-** ~parent~
+*** ~parent~
 
 #+begin_src lisp
 (parent)
@@ -756,7 +763,7 @@ Each predicate accepts no nested query or one explicit ~headings~ query.
 
 The synthetic file root is the parent of each top-level Org heading. The synthetic root itself has no parent.
 
-** ~children~
+*** ~children~
 
 #+begin_src lisp
 (children)
@@ -767,7 +774,7 @@ The synthetic file root is the parent of each top-level Org heading. The synthet
 
 The direct children of a synthetic root are the top-level Org headings in that file.
 
-** ~ancestors~
+*** ~ancestors~
 
 #+begin_src lisp
 (ancestors)
@@ -778,7 +785,7 @@ The direct children of a synthetic root are the top-level Org headings in that f
 
 Every real heading has the synthetic root among its ancestors.
 
-** ~descendants~
+*** ~descendants~
 
 #+begin_src lisp
 (descendants)
@@ -789,7 +796,7 @@ Every real heading has the synthetic root among its ancestors.
 
 A matching real descendant can make its synthetic root eligible as the outer heading-domain result.
 
-** Example
+*** Example
 
 For this outline:
 
@@ -809,14 +816,14 @@ For this outline:
 
 ~(descendants (headings (title "Grandchild")))~ matches ~Parent~ and ~Child~.
 
-* Link relation predicates on headings and files
+** Link relation predicates on headings and files
 :PROPERTIES:
 :CUSTOM_ID: link-relation-predicates-on-headings-and-files
 :END:
 
 These predicates work on ~headings~ and ~files~. They do not work directly on returned link objects.
 
-** ~has-link~
+*** ~has-link~
 
 Syntax:
 
@@ -831,7 +838,7 @@ With a nested query, at least one contained link must match that ~links~ query.
 
 A file query includes links stored in file preamble or root context.
 
-** ~links-to~
+*** ~links-to~
 
 Syntax:
 
@@ -842,7 +849,7 @@ Syntax:
 
 The outer heading or file must have an outgoing resolved target that matches the nested query.
 
-** ~linked-from~
+*** ~linked-from~
 
 Syntax:
 
@@ -856,14 +863,14 @@ Syntax:
 
 A nested query filters the source heading or source file of incoming links.
 
-* Link predicates
+** Link predicates
 :PROPERTIES:
 :CUSTOM_ID: link-predicates
 :END:
 
 The following predicates work only on ~links~.
 
-** ~link-type~
+*** ~link-type~
 
 #+begin_src lisp
 (link-type TYPE...)
@@ -871,7 +878,7 @@ The following predicates work only on ~links~.
 
 The predicate matches any listed stored link type.
 
-** ~source-context~
+*** ~source-context~
 
 #+begin_src lisp
 (source-context CONTEXT...)
@@ -890,7 +897,7 @@ Stored values:
 - ~center_block~: a ~#+begin_center~ block.
 - ~justify_block~: a ~#+begin_justify~ block.
 
-** ~link-target~
+*** ~link-target~
 
 #+begin_src lisp
 (link-target STRING... :regexp t|nil :exact t|nil)
@@ -900,7 +907,7 @@ The predicate matches stored authored target text.
 
 The default uses case-insensitive substring matching.
 
-** ~link-description~
+*** ~link-description~
 
 #+begin_src lisp
 (link-description STRING... :regexp t|nil :exact t|nil)
@@ -908,7 +915,7 @@ The default uses case-insensitive substring matching.
 
 The predicate matches stored authored link descriptions.
 
-** ~has-description~
+*** ~has-description~
 
 #+begin_src lisp
 (has-description)
@@ -916,7 +923,7 @@ The predicate matches stored authored link descriptions.
 
 The predicate matches links that have a stored description.
 
-** ~status~
+*** ~status~
 
 #+begin_src lisp
 (status STATUS...)
@@ -942,7 +949,7 @@ A null stored status means no resolver pass populated the row. ~status~ matches 
 
 ~unsupported~ means the resolver does not support that link or target form. The resolver handles ~file:~ links (including ~file+sys:~ and ~file+emacs:~, which only change how Org opens the target), ~id:~ links (the link target is trimmed of spaces and tabs before it is matched against the trimmed ~ID~ and ~CUSTOM_ID~ values, as Org finds ~[[id:123 56 ]]~ and ~[[id:123 56]]~ alike), and same-file ~#custom-id~ and fuzzy links; other link types are ~unsupported~.
 
-** ~source~
+*** ~source~
 
 Syntax:
 
@@ -956,7 +963,7 @@ Syntax:
 
 ~:any~ accepts any indexed source. A nested query filters the source heading or containing source file.
 
-** ~target~
+*** ~target~
 
 Syntax:
 
@@ -972,7 +979,7 @@ Syntax:
 
 Broken, unresolved, ambiguous, and unsupported links do not match a structured target relation.
 
-* File-target predicates
+** File-target predicates
 :PROPERTIES:
 :CUSTOM_ID: file-target-predicates
 :END:
@@ -995,7 +1002,7 @@ The ~files~ target supports:
 
 File queries do not accept heading-only hierarchy, TODO, planning, outline, or body predicates.
 
-* Root and file semantics
+** Root and file semantics
 :PROPERTIES:
 :CUSTOM_ID: root-and-file-semantics
 :END:
@@ -1012,7 +1019,7 @@ This difference lets clients distinguish a file result from the same file partic
 
 File metadata predicates on a ~headings~ query examine the containing file for real headings. They also evaluate the synthetic root object.
 
-* Query output and includes
+** Query output and includes
 :PROPERTIES:
 :CUSTOM_ID: query-output-and-includes
 :END:
@@ -1025,7 +1032,7 @@ Use ~--include~ to request optional structured data. Includes do not change whic
 
 Read [[../cli.org][CLI Reference]] for options. Read [[./query-json.org][Query JSON Contract]] for response fields.
 
-* File restrictions
+** File restrictions
 :PROPERTIES:
 :CUSTOM_ID: file-restrictions
 :END:
@@ -1036,7 +1043,7 @@ The restriction applies to all three structural targets. It does not rewrite the
 
 Read [[../cli.org][CLI Reference]] for the command option.
 
-* Error behavior
+** Error behavior
 :PROPERTIES:
 :CUSTOM_ID: error-behavior
 :END:
