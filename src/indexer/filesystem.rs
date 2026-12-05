@@ -195,6 +195,14 @@ impl FilesystemInternalPaths {
         }
     }
 
+    /// Treats no path as internal, so discovery keeps database and cache files.
+    pub(super) fn empty() -> Self {
+        Self {
+            database_paths: BTreeSet::new(),
+            cache_directories: Vec::new(),
+        }
+    }
+
     pub(super) fn contains(&self, path: &Path) -> bool {
         self.database_paths.contains(path)
             || self

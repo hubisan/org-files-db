@@ -25,15 +25,44 @@ pub(in crate::indexer) enum ScanRootKind {
     ConfiguredDir,
 }
 
+/// Whether discovery keeps the index's own database and cache files out of the
+/// filesystem entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InternalPathPolicy {
+    Exclude,
+    #[cfg_attr(not(test), allow(dead_code))] // Used by ad-hoc queries (#145).
+    Include,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DiscoveryOptions {
+    pub(crate) internal_paths: InternalPathPolicy,
+}
+
 pub(in crate::indexer) fn discover_org_files(
     config: &Config,
+) -> Result<DiscoveryResult, IndexerError> {
+    discover_sources(
+        config,
+        DiscoveryOptions {
+            internal_paths: InternalPathPolicy::Exclude,
+        },
+    )
+}
+
+pub(in crate::indexer) fn discover_sources(
+    config: &Config,
+    options: DiscoveryOptions,
 ) -> Result<DiscoveryResult, IndexerError> {
     let mut paths = BTreeMap::new();
     let mut filesystem_entries = BTreeMap::new();
     let mut filesystem_symlinks = BTreeMap::new();
     let mut globally_excluded_filesystem_symlinks = BTreeMap::new();
     let mut dangling_filesystem_symlinks = BTreeSet::new();
-    let filesystem_internal_paths = FilesystemInternalPaths::new(config);
+    let filesystem_internal_paths = match options.internal_paths {
+        InternalPathPolicy::Exclude => FilesystemInternalPaths::new(config),
+        InternalPathPolicy::Include => FilesystemInternalPaths::empty(),
+    };
     let mut indexed_universe = IndexedUniverse::default();
     let mut missing_explicit_files = Vec::new();
     let mut globally_excluded = BTreeSet::new();
@@ -673,6 +702,57 @@ exclude = ["alternate/local.txt"]
                 visibility(&discovery, &root.join(relative)),
                 expected,
                 "{relative:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_without_internal_path_exclusions_lists_database_files() {
+        let fixture = TestDir::new("discovery-internal-paths");
+        let root = fixture.path().join("root");
+        write_file(&root.join("db.sqlite"), "");
+        write_file(&root.join("db.sqlite-wal"), "");
+        write_file(&root.join("a.org"), "* A\n");
+        let config_path = fixture.path().join("config.toml");
+        write_file(
+            &config_path,
+            r#"
+db_path = "root/db.sqlite"
+
+[[dirs]]
+path = "root"
+"#,
+        );
+        let config = Config::load_from_file(config_path).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+        for (policy, expect_database_files) in [
+            (InternalPathPolicy::Exclude, false),
+            (InternalPathPolicy::Include, true),
+        ] {
+            let discovery = discover_sources(
+                &config,
+                DiscoveryOptions {
+                    internal_paths: policy,
+                },
+            )
+            .unwrap();
+            for name in ["db.sqlite", "db.sqlite-wal"] {
+                assert_eq!(
+                    discovery
+                        .filesystem_entries
+                        .contains_key(&canonical_root.join(name)),
+                    expect_database_files,
+                    "{policy:?} {name}"
+                );
+            }
+            assert_eq!(
+                discovery
+                    .files
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect::<Vec<_>>(),
+                vec![canonical_root.join("a.org")],
+                "{policy:?}"
             );
         }
     }

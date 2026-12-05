@@ -45,7 +45,6 @@ pub const DB_METADATA_SOURCE_ROOT_EVIDENCE_VERSION_KEY: &str = "source_root_evid
 pub const DB_METADATA_SOURCE_ROOT_EVIDENCE_KEY: &str = "source_root_evidence";
 pub const FTS_SCHEMA_CONTRACT_VERSION: &str = "4";
 
-#[cfg(test)]
 const IN_MEMORY_DATABASE: &str = ":memory:";
 
 pub fn open_database(path: impl AsRef<Path>) -> Result<Connection, DbError> {
@@ -115,13 +114,20 @@ pub(crate) fn open_in_memory_database() -> Result<Connection, DbError> {
     open_in_memory_database_with_schema(&SchemaDefinition::default())
 }
 
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))] // Used by ad-hoc queries (#145).
 pub(crate) fn open_in_memory_database_with_schema(
     schema: &SchemaDefinition,
 ) -> Result<Connection, DbError> {
     let mut connection =
         Connection::open_in_memory().map_err(|source| DbError::OpenInMemory { source })?;
     initialize_database(&mut connection, IN_MEMORY_DATABASE, schema)?;
+    // Keep temporary tables and sort spills off disk for in-memory indexes.
+    connection
+        .pragma_update(None, "temp_store", "MEMORY")
+        .map_err(|source| DbError::Initialize {
+            target: IN_MEMORY_DATABASE.to_string(),
+            source,
+        })?;
     Ok(connection)
 }
 
@@ -532,6 +538,26 @@ mod tests {
         assert_eq!(foreign_keys, 1);
         assert_eq!(synchronous, 1);
         assert_eq!(user_version, i64::from(CURRENT_SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn in_memory_database_keeps_temporary_storage_in_memory() {
+        let connection = open_in_memory_database_with_schema(&SchemaDefinition::new(
+            CURRENT_SCHEMA_VERSION,
+            false,
+        ))
+        .expect("database should open");
+
+        let temp_store: i64 = connection
+            .pragma_query_value(None, "temp_store", |row| row.get(0))
+            .expect("temp_store pragma should be readable");
+        assert_eq!(temp_store, 2);
+
+        // read_index_state validates that database_id is a UUIDv4.
+        let state = super::read_index_state(&connection).expect("index state should load");
+        assert_eq!(state.generation, 0);
+        assert_eq!(state.database_id.len(), 36);
+        assert_eq!(state.database_id.as_bytes()[14], b'4');
     }
 
     #[test]
