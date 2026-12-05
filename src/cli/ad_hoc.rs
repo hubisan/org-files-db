@@ -6,8 +6,10 @@ use std::{
 };
 
 use clap::ValueEnum;
+use rusqlite::Connection;
 
 use crate::{
+    config::Config,
     db::read_index_state,
     indexer::{
         ad_hoc_config, resolve_ad_hoc_sources, AdHocIndex, AdHocIndexError, AdHocIndexOptions,
@@ -28,6 +30,10 @@ use super::{
     query::{
         execute_json_query, execute_presentation_query, explicit_query_includes,
         parse_and_validate, presentation_query_includes, QueryExecution, QuerySelection,
+    },
+    search::{
+        check_search_expression_syntax, search_rows, validated_search_expression, CliSearchScope,
+        SearchIndex, SearchJsonRow, SearchOptions,
     },
     write_compact_json_output, write_json_output,
 };
@@ -78,24 +84,16 @@ pub(super) fn run_ad_hoc_query(
     };
     check_link_rule(&validated, request.includes, request.spec)?;
 
-    let cwd = std::env::current_dir().map_err(CliError::Io)?;
-    let sources = resolve_ad_hoc_sources(&cwd, request.sources, request.recursive)
-        .map_err(CliError::AdHocSource)?;
-    let ad_hoc_config = ad_hoc_config(&config, &sources, &cwd);
-    let AdHocIndex { connection, report } = Indexer::new(OrgizeAdapter::new())
-        .build_ad_hoc_index(
-            &ad_hoc_config,
-            &sources,
-            AdHocIndexOptions {
-                fts: FtsBuild::Disabled,
-                org_content: !validated.target().is_filesystem(),
-            },
-        )
-        .map_err(|error| match error {
-            AdHocIndexError::Source(error) => CliError::AdHocSource(error),
-            AdHocIndexError::Index(error) => CliError::Indexer(error),
-        })?;
-    print_diagnostics(&report, error_format);
+    let connection = build_ad_hoc_connection(
+        &config,
+        request.sources,
+        request.recursive,
+        AdHocIndexOptions {
+            fts: FtsBuild::Disabled,
+            org_content: !validated.target().is_filesystem(),
+        },
+        error_format,
+    )?;
 
     let execution = QueryExecution {
         output: request.output,
@@ -120,6 +118,67 @@ pub(super) fn run_ad_hoc_query(
             write_json_output(writer, &response)
         }
     }
+}
+
+/// Resolves the sources, builds the in-memory index and prints its diagnostics.
+fn build_ad_hoc_connection(
+    config: &Config,
+    sources: &[PathBuf],
+    recursive: bool,
+    options: AdHocIndexOptions,
+    error_format: ErrorFormat,
+) -> Result<Connection, CliError> {
+    let cwd = std::env::current_dir().map_err(CliError::Io)?;
+    let sources =
+        resolve_ad_hoc_sources(&cwd, sources, recursive).map_err(CliError::AdHocSource)?;
+    let ad_hoc_config = ad_hoc_config(config, &sources, &cwd);
+    let AdHocIndex { connection, report } = Indexer::new(OrgizeAdapter::new())
+        .build_ad_hoc_index(&ad_hoc_config, &sources, options)
+        .map_err(|error| match error {
+            AdHocIndexError::Source(error) => CliError::AdHocSource(error),
+            AdHocIndexError::Index(error) => CliError::Indexer(error),
+        })?;
+    print_diagnostics(&report, error_format);
+    Ok(connection)
+}
+
+pub(super) struct AdHocSearch<'a> {
+    pub(super) scope: CliSearchScope,
+    pub(super) expression: &'a str,
+    pub(super) options: SearchOptions,
+    pub(super) config_path: Option<&'a Path>,
+    pub(super) sources: &'a [PathBuf],
+    pub(super) recursive: bool,
+}
+
+/// Searches the named sources. The in-memory index is built for this call with the
+/// FTS tables it needs, so the indexed search gate and `[search]` do not apply.
+/// Errors follow the ad-hoc precedence, with query errors before source errors.
+pub(super) fn run_ad_hoc_search(
+    request: AdHocSearch<'_>,
+    error_format: ErrorFormat,
+) -> Result<Vec<SearchJsonRow>, CliError> {
+    let config = load_cli_config(request.config_path)?;
+    let compiled = validated_search_expression(request.scope, request.expression)?;
+    check_search_expression_syntax(&compiled)?;
+    let connection = build_ad_hoc_connection(
+        &config,
+        request.sources,
+        request.recursive,
+        AdHocIndexOptions {
+            fts: FtsBuild::Enabled {
+                substring: request.options.index == SearchIndex::Substring,
+            },
+            org_content: true,
+        },
+        error_format,
+    )?;
+    search_rows(
+        &connection,
+        &compiled,
+        request.options.index,
+        request.options.occurrences,
+    )
 }
 
 /// Rejects queries that need link resolution, which ad-hoc indexes skip.

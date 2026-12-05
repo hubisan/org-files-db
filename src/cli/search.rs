@@ -91,38 +91,92 @@ fn search_json_rows_for_config_with_options(
     // Validate purely syntactic usage before opening the configured database.
     // This preserves the CLI error contract for invalid input even when the
     // configured database does not exist yet.
+    let compiled = validated_search_expression(scope, expression)?;
+    let connection =
+        open_existing_database_read_only(&config.db_path).map_err(CliError::Database)?;
+    check_indexed_search_backend(&connection, scope, config, options.index)?;
+    search_rows(&connection, &compiled, options.index, options.occurrences)
+}
+
+/// Checks the expression for empty input and scope misuse; returns the compiled text.
+pub(super) fn validated_search_expression(
+    scope: CliSearchScope,
+    expression: &str,
+) -> Result<String, CliError> {
     if expression.trim().is_empty() {
         return Err(CliError::InvalidSearchUsage(
             "search requires a non-empty FTS expression".to_string(),
         ));
     }
-    let _ = compile_search_expression(scope, expression)?;
-    let connection =
-        open_existing_database_read_only(&config.db_path).map_err(CliError::Database)?;
-    let mut rows =
-        production_search_rows_in_index(&connection, scope, expression, config, options.index)?;
-    if options.occurrences {
-        attach_occurrences(&connection, scope, expression, options.index, &mut rows)?;
+    compile_search_expression(scope, expression)
+}
+
+/// Reports FTS5 syntax errors without any index, so ad-hoc search can fail on the
+/// query before it reads a source.
+pub(super) fn check_search_expression_syntax(compiled: &str) -> Result<(), CliError> {
+    let inspect = |operation: &'static str| {
+        move |source| CliError::Search(SearchError::Inspect { operation, source })
+    };
+    let connection = Connection::open_in_memory().map_err(inspect("open search syntax probe"))?;
+    connection
+        .execute_batch(
+            "CREATE VIRTUAL TABLE temp.search_probe USING fts5(title, body, tokenize='unicode61')",
+        )
+        .map_err(inspect("create search syntax probe"))?;
+    let probe = connection
+        .prepare("SELECT rowid FROM search_probe WHERE search_probe MATCH ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_map([compiled], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        });
+    match probe {
+        Ok(_) => Ok(()),
+        Err(source) if is_expected_fts5_expression_error(&source) => {
+            Err(CliError::Search(SearchError::InvalidExpression {
+                expression: None,
+            }))
+        }
+        Err(source) => Err(inspect("probe search syntax")(source)),
+    }
+}
+
+/// Searches `index` for the compiled expression and shapes the rows.
+pub(super) fn search_rows(
+    connection: &Connection,
+    compiled: &str,
+    index: SearchIndex,
+    occurrences: bool,
+) -> Result<Vec<SearchJsonRow>, CliError> {
+    let search_rows = DbReader::search_headings(connection, index.table(), compiled)
+        .map_err(map_search_db_read_error)?;
+    let heading_ids = search_rows
+        .iter()
+        .map(|row| row.heading_id)
+        .collect::<Vec<_>>();
+    let headings =
+        shape_matched_heading_nodes(connection, &heading_ids).map_err(CliError::QueryShape)?;
+    let mut rows = search_rows
+        .into_iter()
+        .zip(headings)
+        .map(|(row, heading)| SearchJsonRow::from_parts(heading, row.rank))
+        .collect::<Vec<_>>();
+    if occurrences {
+        attach_occurrences(connection, compiled, index, &mut rows)?;
     }
     Ok(rows)
 }
 
 fn attach_occurrences(
     connection: &Connection,
-    scope: CliSearchScope,
-    expression: &str,
+    compiled_expression: &str,
     index: SearchIndex,
     rows: &mut [SearchJsonRow],
 ) -> Result<(), CliError> {
-    let compiled_expression = compile_search_expression(scope, expression)?;
     let heading_ids = rows.iter().map(|row| row.heading.id).collect::<Vec<_>>();
-    let mut found = occurrences::load_occurrences(
-        connection,
-        index.table(),
-        &compiled_expression,
-        &heading_ids,
-    )
-    .map_err(map_search_occurrence_error)?;
+    let mut found =
+        occurrences::load_occurrences(connection, index.table(), compiled_expression, &heading_ids)
+            .map_err(map_search_occurrence_error)?;
     for row in rows {
         row.occurrences = Some(found.remove(&row.heading.id).unwrap_or_default());
     }
@@ -139,19 +193,12 @@ fn map_search_occurrence_error(source: rusqlite::Error) -> CliError {
     })
 }
 
-fn production_search_rows_in_index(
+fn check_indexed_search_backend(
     connection: &Connection,
     scope: CliSearchScope,
-    expression: &str,
     config: &Config,
     index: SearchIndex,
-) -> Result<Vec<SearchJsonRow>, CliError> {
-    if expression.trim().is_empty() {
-        return Err(CliError::InvalidSearchUsage(
-            "search requires a non-empty FTS expression".to_string(),
-        ));
-    }
-    let compiled_expression = compile_search_expression(scope, expression)?;
+) -> Result<(), CliError> {
     if !config.search.fts5_enabled {
         return Err(CliError::Search(SearchError::DisabledByConfig));
     }
@@ -174,19 +221,7 @@ fn production_search_rows_in_index(
     {
         return Err(CliError::Search(SearchError::SubstringIndexUnavailable));
     }
-    let search_rows = DbReader::search_headings(connection, index.table(), &compiled_expression)
-        .map_err(map_search_db_read_error)?;
-    let heading_ids = search_rows
-        .iter()
-        .map(|row| row.heading_id)
-        .collect::<Vec<_>>();
-    let headings =
-        shape_matched_heading_nodes(connection, &heading_ids).map_err(CliError::QueryShape)?;
-    Ok(search_rows
-        .into_iter()
-        .zip(headings)
-        .map(|(row, heading)| SearchJsonRow::from_parts(heading, row.rank))
-        .collect())
+    Ok(())
 }
 
 pub(super) fn map_search_db_read_error(error: crate::db::DbReadError) -> CliError {

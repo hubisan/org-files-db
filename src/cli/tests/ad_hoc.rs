@@ -11,6 +11,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+mod search;
+
 const HEADINGS_SPEC: &str = r#"{"columns":[{"name":"title"},{"name":"todo-keyword"},{"name":"tags"},{"name":"file-name"}]}"#;
 const FILES_SPEC: &str = r#"{"columns":[{"name":"file-title"},{"name":"file-name"}]}"#;
 const FILESYSTEM_SPEC: &str = r#"{"columns":[{"name":"file-name"},{"name":"file-path"}]}"#;

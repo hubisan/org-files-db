@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! Black-box tests for `orgfdb query --source`: stderr, exit codes and files on disk.
+//! Black-box tests for `orgfdb query --source` and `orgfdb search --source`: stderr, exit codes and files on disk.
 
 use std::{
     collections::BTreeMap,
@@ -412,6 +412,15 @@ fn ad_hoc_query_writes_no_files() {
                 indexed.join("config.toml").to_str().unwrap(),
                 "(headings)",
             ],
+            vec!["search", "--source", source, "--recursive", "alpha"],
+            vec![
+                "search",
+                "--source",
+                source,
+                "--recursive",
+                "--substring",
+                "alpha",
+            ],
         ] {
             let output = fixture.run_in(&cwd, &args);
             assert!(
@@ -423,4 +432,89 @@ fn ad_hoc_query_writes_no_files() {
     }
     assert_eq!(snapshot(&fixture.0), before);
     assert_eq!(fs::read(&database).unwrap(), database_bytes);
+}
+
+#[test]
+fn ad_hoc_search_error_precedence_reports_exactly_one_error() {
+    let fixture = Fixture::new("search-precedence");
+    fixture.write("bad.toml", b"db_path = [");
+    fixture.write("invalid.org", b"* Bad \xff\n");
+    let invalid = fixture.path("invalid.org").display().to_string();
+    let first = fixture.path("first.org").display().to_string();
+    let cases: [(&[&str], &str, Option<&str>); 6] = [
+        (&["--source", "missing.org", " "], "usage", None),
+        (
+            &["--source", "missing.org", "--title", "title:x"],
+            "query-invalid",
+            None,
+        ),
+        (
+            &["--source", "missing.org", "\"open"],
+            "query-invalid",
+            None,
+        ),
+        (
+            &["--source", "first.org", "--source", "second", "alpha"],
+            "io",
+            Some(&first),
+        ),
+        (
+            &["--config", "bad.toml", "--source", "missing.org", "\"open"],
+            "config",
+            Some("bad.toml"),
+        ),
+        (
+            &["--source", "invalid.org", "alpha"],
+            "source-invalid",
+            Some(&invalid),
+        ),
+    ];
+    for (args, kind, path) in cases {
+        let mut full = vec!["search", "--error-format", "json"];
+        full.extend(args);
+        let output = fixture.run(&full);
+        let exit_code = if kind == "usage" { 2 } else { 1 };
+        assert_eq!(output.status.code(), Some(exit_code), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = stderr(&output);
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+        let error: Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(error["error"]["kind"], kind, "{args:?}");
+        assert_eq!(error["error"]["path"].as_str(), path, "{args:?}");
+
+        let text = fixture.run(&[&["search"], args].concat());
+        assert_eq!(text.status.code(), Some(exit_code), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&text.stderr).trim_end(),
+            error["error"]["message"].as_str().unwrap(),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn ad_hoc_search_skips_bad_discovered_files_with_rebuild_warning() {
+    let fixture = Fixture::new("search-discovered");
+    fixture.write("notes/good.org", b"* Good\n");
+    fixture.write("notes/invalid.org", b"* Bad \xff\n");
+    fixture.write(
+        "config.toml",
+        format!(
+            "db_path = {:?}\n\n[search]\nfts5_enabled = false\n\n[[dirs]]\npath = \"notes\"\nrecursive = false\n",
+            fixture.path("db/index.sqlite"),
+        )
+        .as_bytes(),
+    );
+    let rebuild = fixture.run(&["rebuild", "--config", "config.toml"]);
+    assert!(rebuild.status.success(), "{}", stderr(&rebuild));
+    assert!(stderr(&rebuild).contains("skipped: file is not valid UTF-8"));
+
+    let output = fixture.run(&["search", "--source", "notes", "good"]);
+    let rows = stdout_json(&output);
+    assert!(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["title"] == "Good"));
+    assert_eq!(stderr(&output), stderr(&rebuild));
 }

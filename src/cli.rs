@@ -29,7 +29,7 @@ mod search;
 mod tests;
 mod view;
 
-use ad_hoc::{run_ad_hoc_query, AdHocQuery};
+use ad_hoc::{run_ad_hoc_query, run_ad_hoc_search, AdHocQuery, AdHocSearch};
 use args::{Cli, CliOutputFormat, CliQueryOutputFormat, Command};
 use clap::Parser;
 use error::{CliError, ErrorFormat};
@@ -260,23 +260,36 @@ where
             body,
             occurrences,
             substring,
+            source,
+            recursive,
             config,
             expression,
         } => {
             let output_format = format.selected();
-            let rows = search_json_rows_with_options(
-                cli_search_scope(title, body),
-                &expression,
-                config.as_deref(),
-                SearchOptions {
-                    occurrences,
-                    index: if substring {
-                        SearchIndex::Substring
-                    } else {
-                        SearchIndex::Words
-                    },
+            let scope = cli_search_scope(title, body);
+            let options = SearchOptions {
+                occurrences,
+                index: if substring {
+                    SearchIndex::Substring
+                } else {
+                    SearchIndex::Words
                 },
-            )?;
+            };
+            let rows = if source.is_empty() {
+                search_json_rows_with_options(scope, &expression, config.as_deref(), options)?
+            } else {
+                run_ad_hoc_search(
+                    AdHocSearch {
+                        scope,
+                        expression: &expression,
+                        options,
+                        config_path: config.as_deref(),
+                        sources: &source,
+                        recursive,
+                    },
+                    error_format,
+                )?
+            };
             write_output(output_format, writer, &rows)
         }
     }

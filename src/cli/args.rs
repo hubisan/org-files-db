@@ -169,9 +169,21 @@ pub(super) enum Command {
         occurrences: bool,
         #[arg(
             long,
-            help = "Match substrings of at least three characters (needs [search].substring_search)"
+            help = "Match substrings of at least three characters (indexed search needs [search].substring_search)"
         )]
         substring: bool,
+        #[arg(
+            long = "source",
+            value_name = "PATH",
+            help = "Index PATH (Org file or directory) in memory instead of using the database; repeatable"
+        )]
+        source: Vec<PathBuf>,
+        #[arg(
+            long,
+            requires = "source",
+            help = "Also index subdirectories of directory sources"
+        )]
+        recursive: bool,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(help = "Raw SQLite FTS5 MATCH expression")]

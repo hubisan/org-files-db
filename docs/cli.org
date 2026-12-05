@@ -691,7 +691,7 @@ orgfdb query --source ~/Downloads --recursive '(fs-files (extension "pdf"))'
 
 *** Index contents
 
-Heading body text is always stored, so ~has-text~ works whatever the configuration says. The ad-hoc index has no full-text index and no link resolution. Discovery excludes no database files, SQLite sidecars or presentation caches: a file named ~org-files-db.sqlite~ inside a source directory is an ordinary file there.
+Heading body text is always stored, so ~has-text~ works whatever the configuration says. A ~query --source~ index has no full-text index (see [[*Searching ad-hoc sources][~search --source~]]) and no link resolution. Discovery excludes no database files, SQLite sidecars or presentation caches: a file named ~org-files-db.sqlite~ inside a source directory is an ordinary file there.
 
 Filesystem queries (~fs-files~, ~fs-dirs~) skip Org parsing and read no Org file content: they build only the filesystem metadata, a bad ~.org~ file gives no warning, and an unreadable or invalid explicit ~.org~ source does not fail them. Their results equal those of a parsed run.
 
@@ -742,7 +742,7 @@ Search is separate from the structural query language.
 ** Synopsis
 
 #+begin_src shell
-orgfdb search [--title | --body] [--occurrences] [--substring] [--config PATH] [--format json | --json] EXPRESSION
+orgfdb search [--title | --body] [--occurrences] [--substring] [--source PATH]... [--recursive] [--config PATH] [--format json | --json] EXPRESSION
 #+end_src
 
 The expression must not be empty.
@@ -754,14 +754,22 @@ Without ~--title~ or ~--body~, search uses both indexed FTS columns.
 
 The two scope options conflict.
 
-~--substring~ uses the trigram index of ~search.substring_search~ instead of the word index. Each term then matches any substring of at least three characters, so ~zept~ finds "Rezept" and ~"ide" AND "est"~ needs both substrings. Shorter terms match nothing. Case and diacritics are ignored. Without the index, search fails with ~index-not-trusted~ and asks to set ~substring_search = true~ and rebuild. ~--substring~ works with ~--title~, ~--body~ and ~--occurrences~.
+~--substring~ uses the trigram index of ~search.substring_search~ instead of the word index. Each term then matches any substring of at least three characters, so ~zept~ finds "Rezept" and ~"ide" AND "est"~ needs both substrings. Shorter terms match nothing. Case and diacritics are ignored. Without the index, indexed search fails with ~index-not-trusted~ and asks to set ~substring_search = true~ and rebuild. ~--substring~ works with ~--title~, ~--body~ and ~--occurrences~.
 
 If one scope option is active, the expression cannot contain its own explicit FTS column filter.
 With a scope option, parentheses outside double-quoted strings must be balanced and a ~)~ may not close more than was opened, so the expression cannot escape the scope.
 
+** Searching ad-hoc sources
+
+~--source PATH~ (repeatable) searches Org files and directories without a database: the sources are indexed into a short-lived in-memory database and searched there. ~--recursive~ also indexes subdirectories of directory sources and needs ~--source~. Sources, discovery, errors, the ~rebuild~ warning for skipped files, ~--error-format json~, ~--config~ handling and the guarantee that no file is written are those of ~query --source~; see [[*Ad-hoc sources][Ad-hoc sources]] under ~orgfdb query~. Result ids are valid only inside one response.
+
+The word index is always built with heading body text, so ~--title~, ~--body~ and ~--occurrences~ need no search configuration. The trigram index is built only with ~--substring~, whose terms of fewer than three characters match nothing. ~[search]~ from ~--config~ never applies, and the "Search requirements" below do not: ad-hoc search never fails with ~search-disabled~ or ~index-not-trusted~. Only ~[todo]~, ~[links]~ and ~[query]~ of ~--config~ apply, as for ~query --source~.
+
+An FTS5 syntax error in the expression is reported before any source is read, so the order is: Clap usage errors, configuration errors, the empty expression and scope misuse, FTS5 syntax errors, explicit sources in command-line order, then explicit file content. The output is the same as for indexed search.
+
 ** Search requirements
 
-Search requires all of these conditions:
+Indexed search (without ~--source~) requires all of these conditions:
 
 - the active configuration has ~search.fts5_enabled = true~
 - the opened SQLite build supports FTS5
@@ -849,7 +857,7 @@ Search returns normalized structural heading fields. It does not return structur
 
 SQLite FTS5 decides what matched, with its own tokenizer and query rules: a phrase is one run, a prefix query marks each whole token it matched, and terms only under ~NOT~ are not marked. FTS5 matches tokens, so markup around a word (~=Code test=~) does not hide it and the run covers the word only. One row can have several occurrences, and a row of a heading whose body matched lists only the body occurrences.
 
-The positions are those of the last index run. If the file changed after that, they can be wrong until the watcher or ~orgfdb rebuild~ indexes it again. A file title taken from the file name has no source position: ~line~, ~column~, ~byte_start~ and ~byte_end~ are ~null~ there. Body occurrences need an index built with ~search.index_body_text = true~.
+The positions are those of the last index run. If the file changed after that, they can be wrong until the watcher or ~orgfdb rebuild~ indexes it again. A file title taken from the file name has no source position: ~line~, ~column~, ~byte_start~ and ~byte_end~ are ~null~ there. In indexed search, body occurrences need an index built with ~search.index_body_text = true~; ad-hoc search always stores body text.
 
 * Exit codes
 
@@ -884,8 +892,8 @@ With ~json~, an error is written to standard error as exactly one line of JSON, 
 - ~usage~: invalid arguments, including Clap usage errors (exit code ~2~), invalid presentation specs, and unreadable or invalid ~--restrict-files-json~ input.
 - ~config~: the config file is missing, unreadable or invalid.
 - ~database~: the database cannot be opened, read or migrated, an index run failed, or the index state or schema is unsupported.
-- ~index-not-trusted~: ~search~ cannot use the FTS index because it is missing, untrusted, incompatible or was built without body text. Run ~orgfdb rebuild~.
-- ~search-disabled~: ~search~ was run while ~[search].fts5_enabled~ is false.
+- ~index-not-trusted~: indexed ~search~ (without ~--source~) cannot use the FTS index because it is missing, untrusted, incompatible or was built without body text. Run ~orgfdb rebuild~.
+- ~search-disabled~: indexed ~search~ (without ~--source~) was run while ~[search].fts5_enabled~ is false.
 - ~query-invalid~: a structural query or an FTS5 search expression does not parse or validate, or an ad-hoc query needs link resolution.
 - ~stale-index~: ~query~ was run with ~--expect-database-id~ or ~--expect-generation~ and the committed index state differs. Reload the ids from a fresh response.
 - ~io~: a filesystem, output, watcher or watcher-control socket error, including an ad-hoc source that is missing, inaccessible or unreadable.

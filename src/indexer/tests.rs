@@ -7990,3 +7990,55 @@ fn transient_classification_covers_busy_database_and_vanished_files_only() {
     }
     .is_transient());
 }
+
+#[test]
+fn ad_hoc_index_builds_trigram_only_for_substring() {
+    let test_dir = TestDir::new("ad-hoc-trigram");
+    write_file(&test_dir.path().join("notes/a.org"), "* Alpha\nbody\n");
+    let cwd = test_dir.path().to_path_buf();
+    let sources = super::resolve_ad_hoc_sources(&cwd, &[PathBuf::from("notes")], false)
+        .expect("sources should resolve");
+    let base = Config {
+        db_path: cwd.join("unused.sqlite"),
+        files: Vec::new(),
+        dirs: Vec::new(),
+        links: Default::default(),
+        todo: Default::default(),
+        search: Default::default(),
+        ..Default::default()
+    };
+    let config = super::ad_hoc_config(&base, &sources, &cwd);
+    for substring in [false, true] {
+        let index = Indexer::new(OrgizeAdapter::new())
+            .build_ad_hoc_index(
+                &config,
+                &sources,
+                super::AdHocIndexOptions {
+                    fts: FtsBuild::Enabled { substring },
+                    org_content: true,
+                },
+            )
+            .expect("ad-hoc index should build");
+        let has_table = |name: &str| -> bool {
+            index
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .expect("table lookup should work")
+        };
+        let substring_indexed: String = index
+            .connection
+            .query_row(
+                "SELECT value FROM db_metadata WHERE key = 'fts_substring_indexed'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("metadata should load");
+        assert!(has_table("heading_fts"), "substring={substring}");
+        assert_eq!(has_table("heading_trigram_fts"), substring);
+        assert_eq!(substring_indexed, if substring { "1" } else { "0" });
+    }
+}

@@ -65,7 +65,7 @@ The watcher runs in the foreground. Press ~Ctrl-C~ to stop it.
 - ~orgfdb rebuild~ creates or refreshes the complete configured index.
 - ~orgfdb watch~ monitors configured inputs and applies incremental updates.
 - ~orgfdb query~ runs structural queries against the existing database, or with ~--source~ against files and directories that are not indexed.
-- ~orgfdb search~ runs SQLite FTS5 search against the trusted search index.
+- ~orgfdb search~ runs SQLite FTS5 search against the trusted search index, or with ~--source~ against files and directories that are not indexed.
 - ~orgfdb headings~ prints stored heading rows for inspection.
 - ~orgfdb links~ prints stored link rows for inspection.
 - ~orgfdb status~ prints the database identity, generation, and canonical database path.
@@ -125,6 +125,7 @@ Read [[./docs/reference/query-language.org][Structural Query Language]] for the 
 #+begin_src shell
 orgfdb search --config ./org-files-db.toml 'sqlite AND database'
 orgfdb search --config ./org-files-db.toml --title 'sql*'
+orgfdb search --source ~/projects/foo --recursive --body 'sqlite'
 #+end_src
 
 ~--title~ and ~--body~ restrict the search to one indexed column. Output is JSON.

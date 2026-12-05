@@ -562,9 +562,13 @@ fn parses_rebuild_and_headings_arguments() {
             body,
             occurrences,
             substring,
+            source,
+            recursive,
             config,
             expression,
         } => {
+            assert!(source.is_empty());
+            assert!(!recursive);
             assert!(format.json);
             assert!(!title);
             assert!(!body);
@@ -595,9 +599,13 @@ fn parses_rebuild_and_headings_arguments() {
             body,
             occurrences,
             substring,
+            source,
+            recursive,
             config,
             expression,
         } => {
+            assert!(source.is_empty());
+            assert!(!recursive);
             assert!(format.json);
             assert!(title);
             assert!(!body);
