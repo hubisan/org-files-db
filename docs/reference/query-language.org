@@ -1,43 +1,60 @@
 #+TITLE: Structural Query Language
 #+STARTUP: showall
 
-~orgfdb query~ uses a small Lisp-like language for structural queries over indexed Org data and filesystem metadata.
+~orgfdb query~ uses a small Lisp-like language for structural queries over indexed Org data and filesystem metadata. A query names a target, for example ~headings~, and an expression that filters the target.
 
 This document describes the current implemented language. It does not describe presentation output or FTS5 search.
 
-* Quick examples
+* Contents
+:PROPERTIES:
+:CUSTOM_ID: contents
+:END:
 
-Open TODO items:
+- [[#quick-examples][Quick examples]]
+- [[#basic-grammar][Basic grammar]]
+- [[#targets][Targets]]
+- [[#predicates][Predicates]]
+- [[#options][Options]]
+- Details: [[#boolean-expressions][Boolean expressions]], [[#nested-queries][Nested queries]], [[#common-text-options][Common text options]], [[#tag-matching][Tag matching]], [[#property-matching][Property matching]], [[#keyword-matching][Keyword matching]], [[#heading-predicates][Heading predicates]], [[#outline-path-predicates][Outline path predicates]], [[#timestamp-predicates][Timestamp predicates]], [[#date-and-time-values][Date and time values]], [[#hierarchy-predicates][Hierarchy predicates]], [[#link-relation-predicates-on-headings-and-files][Link relation predicates]], [[#link-predicates][Link predicates]], [[#file-target-predicates][File-target predicates]], [[#root-and-file-semantics][Root and file semantics]], [[#query-output-and-includes][Query output and includes]], [[#file-restrictions][File restrictions]], [[#error-behavior][Error behavior]]
+
+* Quick examples
+:PROPERTIES:
+:CUSTOM_ID: quick-examples
+:END:
+
+#+begin_src lisp
+(headings)                                                    ; all headings
+(headings (not (done)))                                       ; open TODO items
+(todo "NEXT")                                                 ; same as (headings (todo "NEXT"))
+(and (todo "NEXT") (priority "A"))                            ; NEXT items with priority A
+(headings (tags "project" "urgent" :match :all))              ; both tags
+(headings (property "CATEGORY" "work"))                       ; property value
+(headings (keyword "AUTHOR" "Alice"))                         ; file keyword
+(headings (scheduled :on today))                              ; scheduled for today
+(headings (file-modified :from -7 :to today))                 ; file changed in the last 7 days
+(headings (children (headings (todo "NEXT"))))                ; parents of NEXT items
+(headings (has-link (links (status "broken"))))               ; headings with a broken link
+(headings (links-to (files (file-title "Projects" :exact t)))) ; headings that link to a file
+(files (tags "project"))                                      ; files with a tag
+(files (linked-from :any))                                    ; files that other entries link to
+(links (status "broken" "unresolved"))                        ; broken or unresolved links
+(links (link-type "file" "id"))                               ; links by type
+(links (source (files (file-name "inbox.org" :exact t))))     ; links in one file
+(links (target (headings (title "Architecture" :exact t))))   ; links to one heading
+(fs-files (extension "pdf"))                                  ; PDF files in the indexed directories
+(fs-dirs (name "projects"))                                   ; directories by name
+#+end_src
+
+A bare heading predicate is shorthand for a ~headings~ query. Run a query with ~orgfdb query~ and quote it for the shell:
 
 #+begin_src shell
 orgfdb query '(headings (not (done)))'
 #+end_src
 
-Resolved links:
-
-#+begin_src shell
-orgfdb query '(links (status "resolved"))'
-#+end_src
-
-Files with a project tag:
-
-#+begin_src shell
-orgfdb query '(files (tags "project"))'
-#+end_src
-
-A bare heading predicate is shorthand for a ~headings~ query:
-
-#+begin_src shell
-orgfdb query '(todo "NEXT")'
-#+end_src
-
-The previous command is equivalent to:
-
-#+begin_src shell
-orgfdb query '(headings (todo "NEXT"))'
-#+end_src
-
 * Basic grammar
+:PROPERTIES:
+:CUSTOM_ID: basic-grammar
+:END:
 
 The main forms are:
 
@@ -62,10 +79,24 @@ Boolean option values use ~t~ or ~nil~. Keyword values use forms such as ~:any~ 
 Quote the complete query expression in a normal shell. This prevents the shell from interpreting parentheses and spaces.
 
 * Targets
+:PROPERTIES:
+:CUSTOM_ID: targets
+:END:
 
 The outer target controls the result domain.
 
+| Target   | Returns                                            | Predicates                                                                  |
+|----------+----------------------------------------------------+-----------------------------------------------------------------------------|
+| [[#headings][headings]] | Real headings and one synthetic root for each file | Heading, file metadata, tag, property, keyword and link relation predicates |
+| [[#files][files]]    | File objects                                       | [[#file-target-predicates][File-target predicates]]                                                      |
+| [[#links][links]]    | Stored link objects                                | [[#link-predicates][Link predicates]]                                                             |
+| [[#fs-files-and-fs-dirs][fs-files]] | Regular files from the metadata index              | ~name~, ~file-name~, ~path~, ~parent~, ~extension~                          |
+| [[#fs-files-and-fs-dirs][fs-dirs]]  | Directories from the metadata index                | ~name~, ~path~, ~parent~                                                    |
+
 ** ~headings~
+:PROPERTIES:
+:CUSTOM_ID: headings
+:END:
 
 ~headings~ returns real headings and matching synthetic file roots.
 
@@ -79,18 +110,27 @@ The complete heading-query domain contains:
 A matching synthetic root is serialized as ~kind = "root"~. It is never serialized as a real ~heading~ result.
 
 ** ~links~
+:PROPERTIES:
+:CUSTOM_ID: links
+:END:
 
 ~links~ returns stored link objects.
 
 A link query requires the explicit ~links~ wrapper. Nested source or target filters change matching only.
 
 ** ~files~
+:PROPERTIES:
+:CUSTOM_ID: files
+:END:
 
 ~files~ returns file objects.
 
 File-level tags, properties, keywords, and preamble links use the synthetic file-root storage context.
 
 ** ~fs-files~ and ~fs-dirs~
+:PROPERTIES:
+:CUSTOM_ID: fs-files-and-fs-dirs
+:END:
 
 ~fs-files~ returns regular files of all extensions and ~fs-dirs~ returns directories, including the configured roots and empty directories. Both read the metadata index for ~[[dirs]]~. See [[../config.org][Configuration Reference]] for discovery rules.
 
@@ -98,13 +138,13 @@ By default both targets omit entries reached only through logical paths with a d
 
 Both targets support text filters for names and paths. Files can also be filtered by extension.
 
-| Predicate | Applies to | Matches |
-|-----------+------------+---------|
-| ~(name TEXT)~ | Both | Entry name |
-| ~(file-name TEXT)~ | ~fs-files~ | Alias for ~name~ |
-| ~(path TEXT)~ | Both | Canonical absolute entry path |
-| ~(parent TEXT)~ | Both | Canonical absolute parent path |
-| ~(extension EXT)~ | ~fs-files~ | Case-insensitive exact final extension, without the leading dot |
+| Predicate          | Applies to | Matches                                                         |
+|--------------------+------------+-----------------------------------------------------------------|
+| ~(name TEXT)~      | Both       | Entry name                                                      |
+| ~(file-name TEXT)~ | ~fs-files~ | Alias for ~name~                                                |
+| ~(path TEXT)~      | Both       | Canonical absolute entry path                                   |
+| ~(parent TEXT)~    | Both       | Canonical absolute parent path                                  |
+| ~(extension EXT)~  | ~fs-files~ | Case-insensitive exact final extension, without the leading dot |
 
 Name, path and parent use case-insensitive substring matching by default. They also accept ~:exact t~ for exact text and ~:regexp t~ for regular expressions. Combine predicates with ~and~, ~or~ and ~not~. Filesystem targets support flat output only and have no structural includes or nested relation predicates.
 
@@ -115,7 +155,51 @@ Name, path and parent use case-insensitive substring matching by default. They a
 (fs-files (and (extension "pdf") (parent "/memento/rechnungen" :exact t)))
 #+end_src
 
+* Predicates
+:PROPERTIES:
+:CUSTOM_ID: predicates
+:END:
+
+Each name links to its details.
+
+| Predicates                                                                                        | Targets                      | Matches                                                                |
+|---------------------------------------------------------------------------------------------------+------------------------------+------------------------------------------------------------------------|
+| [[#boolean-expressions][and, or, not]]                                                                                      | All                          | Combine or negate expressions                                          |
+| [[#tag-matching][tags, tags-all]]                                                                                    | ~headings~, ~files~          | Tags. Heading queries include inherited tags by default                |
+| [[#property-matching][property]]                                                                                          | ~headings~, ~files~          | A property key, or a key and a value                                   |
+| [[#keyword-matching][keyword]]                                                                                           | ~headings~, ~files~          | A keyword such as ~#+TITLE~, or a keyword and a value                  |
+| [[#todo][todo]]                                                                                              | ~headings~                   | Any TODO keyword, or the listed keywords                               |
+| [[#done][done]]                                                                                              | ~headings~                   | Closed TODO keywords                                                   |
+| [[#title][title]]                                                                                             | ~headings~                   | The heading title                                                      |
+| [[#has-text][has-text]]                                                                                          | ~headings~                   | The body text                                                          |
+| [[#level][level]]                                                                                             | ~headings~                   | The outline level                                                      |
+| [[#priority][priority]]                                                                                          | ~headings~                   | The priority                                                           |
+| [[#id][id]]                                                                                                | ~headings~, ~files~, ~links~ | Database ids                                                           |
+| [[#file-metadata-predicates][file-name, file-path, file-dir, file-title, file-modified]]                                         | ~headings~, ~files~          | The containing file                                                    |
+| [[#outline-path-predicates][outline-contains, outline-sequence]]                                                                | ~headings~                   | The outline path                                                       |
+| [[#timestamp-predicates][ts, ts-active, ts-inactive, scheduled, deadline, closed, planning]]                                 | ~headings~                   | Timestamps and planning lines                                          |
+| [[#hierarchy-predicates][parent, children, ancestors, descendants]]                                                          | ~headings~                   | Related headings in the same file                                      |
+| [[#link-relation-predicates-on-headings-and-files][has-link, links-to, linked-from]]                                                                   | ~headings~, ~files~          | Contained, outgoing or incoming links                                  |
+| [[#link-predicates][link-type, source-context, link-target, link-description, has-description, status, source, target]] | ~links~                      | The type, text, status, source or target of a link                     |
+| [[#fs-files-and-fs-dirs][name, file-name, path, parent, extension]]                                                          | ~fs-files~, ~fs-dirs~        | Entry names and paths. ~file-name~ and ~extension~ only for ~fs-files~ |
+
+* Options
+:PROPERTIES:
+:CUSTOM_ID: options
+:END:
+
+| Option                | Values                               | Effect                                                                            |
+|-----------------------+--------------------------------------+-----------------------------------------------------------------------------------|
+| [[#exact][:exact]]                | ~t~, ~nil~                           | Exact text matching                                                               |
+| [[#regexp][:regexp]]               | ~t~, ~nil~                           | Regular-expression matching                                                       |
+| ~:inherit~            | ~t~, ~nil~                           | Use inherited [[#tag-matching][tags]], [[#property-matching][properties]] or [[#keyword-matching][keywords]] in heading queries. The default is ~t~ |
+| ~:match~              | ~:any~, ~:all~                       | Match any or all [[#tag-matching][tags]]. The default is ~:any~                                      |
+| ~:from~, ~:to~, ~:on~ | [[#date-and-time-values][Dates, datetimes, today, day offsets]] | Limit [[#timestamp-predicates][timestamp predicates]]                                                        |
+
 * Boolean expressions
+:PROPERTIES:
+:CUSTOM_ID: boolean-expressions
+:END:
 
 ~and~ requires every child expression to match.
 
@@ -138,6 +222,9 @@ Name, path and parent use case-insensitive substring matching by default. They a
 Boolean expressions work inside the active target domain.
 
 * Nested queries
+:PROPERTIES:
+:CUSTOM_ID: nested-queries
+:END:
 
 Relation predicates use explicit nested target wrappers.
 
@@ -152,10 +239,16 @@ A nested query filters related indexed objects. The outer query still controls t
 Invalid nested targets are validation errors.
 
 * Common text options
+:PROPERTIES:
+:CUSTOM_ID: common-text-options
+:END:
 
 Several text predicates support these options.
 
 ** ~:exact~
+:PROPERTIES:
+:CUSTOM_ID: exact
+:END:
 
 ~:exact t~ requests exact text matching for predicates that support it.
 
@@ -175,6 +268,9 @@ For most text predicates, ~:exact t~ requires one text argument. ~outline-sequen
 Do not combine ~:exact t~ with ~:regexp t~.
 
 ** ~:regexp~
+:PROPERTIES:
+:CUSTOM_ID: regexp
+:END:
 
 ~:regexp t~ uses Rust regular-expression matching for supported predicates.
 
@@ -199,6 +295,9 @@ Regular-expression matching requires backend regexp support. Matching is case-se
 The old ~tags-regexp~ operator is not supported. Use ~(tags "PATTERN" :regexp t)~.
 
 * Tag matching
+:PROPERTIES:
+:CUSTOM_ID: tag-matching
+:END:
 
 ~tags~ works on ~headings~ and ~files~.
 
@@ -238,6 +337,9 @@ Examples:
 The parser normalizes that alias before semantic validation.
 
 * Property matching
+:PROPERTIES:
+:CUSTOM_ID: property-matching
+:END:
 
 ~property~ works on ~headings~ and ~files~.
 
@@ -273,6 +375,9 @@ Examples:
 #+end_src
 
 * Keyword matching
+:PROPERTIES:
+:CUSTOM_ID: keyword-matching
+:END:
 
 ~keyword~ works on ~headings~ and ~files~.
 
@@ -301,10 +406,16 @@ Examples:
 #+end_src
 
 * Heading predicates
+:PROPERTIES:
+:CUSTOM_ID: heading-predicates
+:END:
 
 The following predicates are valid on ~headings~ unless another target is listed.
 
 ** ~todo~
+:PROPERTIES:
+:CUSTOM_ID: todo
+:END:
 
 Syntax:
 
@@ -322,6 +433,9 @@ With arguments, it matches any listed stored TODO keyword. Keyword comparison is
 #+end_src
 
 ** ~done~
+:PROPERTIES:
+:CUSTOM_ID: done
+:END:
 
 Syntax:
 
@@ -332,6 +446,9 @@ Syntax:
 ~done~ matches headings whose stored TODO type is ~closed~.
 
 ** ~title~
+:PROPERTIES:
+:CUSTOM_ID: title
+:END:
 
 Syntax:
 
@@ -348,6 +465,9 @@ A title query can also match the synthetic file-root title. Such a result has ~k
 #+end_src
 
 ** ~has-text~
+:PROPERTIES:
+:CUSTOM_ID: has-text
+:END:
 
 Syntax:
 
@@ -365,6 +485,9 @@ The database must contain body text. Rebuild with body indexing enabled before y
 #+end_src
 
 ** ~level~
+:PROPERTIES:
+:CUSTOM_ID: level
+:END:
 
 Supported forms are:
 
@@ -387,6 +510,9 @@ Examples:
 The synthetic file root uses level ~0~.
 
 ** ~id~
+:PROPERTIES:
+:CUSTOM_ID: id
+:END:
 
 ~id~ matches objects by database id. It is valid for ~headings~, ~files~ and ~links~ and takes one or more integer ids.
 
@@ -411,6 +537,9 @@ The id is the ~id~ field of the normal query result. In a ~headings~ query it is
 Database ids are only valid for one database generation. A client that loads objects by id passes ~--expect-database-id~ and ~--expect-generation~ to ~orgfdb query~ so that a changed index fails with ~stale-index~ instead of returning other objects. Read [[../cli.org][CLI Reference]].
 
 ** ~priority~
+:PROPERTIES:
+:CUSTOM_ID: priority
+:END:
 
 Supported forms are:
 
@@ -437,6 +566,9 @@ Examples:
 #+end_src
 
 ** File metadata predicates
+:PROPERTIES:
+:CUSTOM_ID: file-metadata-predicates
+:END:
 
 These predicates work on ~headings~ and ~files~:
 
@@ -499,6 +631,9 @@ At least one date option is required. This predicate matches the persisted file 
 It works on ~headings~ and ~files~.
 
 * Outline path predicates
+:PROPERTIES:
+:CUSTOM_ID: outline-path-predicates
+:END:
 
 The complete heading path starts with the synthetic file-root title.
 
@@ -529,6 +664,9 @@ The supplied arguments must match a contiguous sequence of path components in or
 ~:exact t~ requires exact component matches. ~:regexp t~ applies each pattern to its corresponding component.
 
 * Timestamp predicates
+:PROPERTIES:
+:CUSTOM_ID: timestamp-predicates
+:END:
 
 These predicates work on ~headings~:
 
@@ -557,6 +695,9 @@ All timestamp predicates except ~file-modified~ can omit all three options. With
 ~planning~ matches any stored ~scheduled~, ~deadline~, or ~closed~ value.
 
 * Date and time values
+:PROPERTIES:
+:CUSTOM_ID: date-and-time-values
+:END:
 
 Temporal options accept:
 
@@ -596,6 +737,9 @@ Examples:
 #+end_src
 
 * Hierarchy predicates
+:PROPERTIES:
+:CUSTOM_ID: hierarchy-predicates
+:END:
 
 Hierarchy predicates work on ~headings~ and stay within one indexed file.
 
@@ -666,6 +810,9 @@ For this outline:
 ~(descendants (headings (title "Grandchild")))~ matches ~Parent~ and ~Child~.
 
 * Link relation predicates on headings and files
+:PROPERTIES:
+:CUSTOM_ID: link-relation-predicates-on-headings-and-files
+:END:
 
 These predicates work on ~headings~ and ~files~. They do not work directly on returned link objects.
 
@@ -710,6 +857,9 @@ Syntax:
 A nested query filters the source heading or source file of incoming links.
 
 * Link predicates
+:PROPERTIES:
+:CUSTOM_ID: link-predicates
+:END:
 
 The following predicates work only on ~links~.
 
@@ -823,6 +973,9 @@ Syntax:
 Broken, unresolved, ambiguous, and unsupported links do not match a structured target relation.
 
 * File-target predicates
+:PROPERTIES:
+:CUSTOM_ID: file-target-predicates
+:END:
 
 The ~files~ target supports:
 
@@ -843,6 +996,9 @@ The ~files~ target supports:
 File queries do not accept heading-only hierarchy, TODO, planning, outline, or body predicates.
 
 * Root and file semantics
+:PROPERTIES:
+:CUSTOM_ID: root-and-file-semantics
+:END:
 
 Each indexed file has one synthetic level-0 root object.
 
@@ -857,6 +1013,9 @@ This difference lets clients distinguish a file result from the same file partic
 File metadata predicates on a ~headings~ query examine the containing file for real headings. They also evaluate the synthetic root object.
 
 * Query output and includes
+:PROPERTIES:
+:CUSTOM_ID: query-output-and-includes
+:END:
 
 Query matching is independent from output shape and includes.
 
@@ -867,6 +1026,9 @@ Use ~--include~ to request optional structured data. Includes do not change whic
 Read [[../cli.org][CLI Reference]] for options. Read [[./query-json.org][Query JSON Contract]] for response fields.
 
 * File restrictions
+:PROPERTIES:
+:CUSTOM_ID: file-restrictions
+:END:
 
 ~--restrict-files-json~ adds an exact owning-file restriction outside the query expression.
 
@@ -875,6 +1037,9 @@ The restriction applies to all three structural targets. It does not rewrite the
 Read [[../cli.org][CLI Reference]] for the command option.
 
 * Error behavior
+:PROPERTIES:
+:CUSTOM_ID: error-behavior
+:END:
 
 Malformed syntax is a query parse error. Unknown predicates and invalid target combinations are validation errors.
 
@@ -895,26 +1060,4 @@ Use a nested source file query to filter links by source file:
 
 #+begin_src lisp
 (links (source (files (file-path "notes.org" :exact t))))
-#+end_src
-
-* Complete examples
-
-#+begin_src shell
-orgfdb query '(headings)'
-orgfdb query '(headings (not (done)))'
-orgfdb query '(and (todo "NEXT") (priority "A"))'
-orgfdb query '(headings (tags "project" "urgent" :match :all))'
-orgfdb query '(headings (property "CATEGORY" "work"))'
-orgfdb query '(headings (keyword "AUTHOR" "Alice"))'
-orgfdb query '(headings (file-modified :from -7 :to today))'
-orgfdb query '(headings (scheduled :on today))'
-orgfdb query '(headings (children (headings (todo "NEXT"))))'
-orgfdb query '(headings (has-link (links (status "broken"))))'
-orgfdb query '(headings (links-to (files (file-title "Projects" :exact t))))'
-orgfdb query '(files (tags "project"))'
-orgfdb query '(files (linked-from :any))'
-orgfdb query '(links (link-type "file" "id"))'
-orgfdb query '(links (status "broken" "unresolved"))'
-orgfdb query '(links (source (files (file-name "inbox.org" :exact t))))'
-orgfdb query '(links (target (headings (title "Architecture" :exact t))))'
 #+end_src
