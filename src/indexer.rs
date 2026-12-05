@@ -769,6 +769,7 @@ where
             config,
             DiscoveryOptions {
                 internal_paths: InternalPathPolicy::Exclude,
+                unreadable_entries: UnreadableEntryPolicy::Fail,
             },
         )?;
         source_root_evidence

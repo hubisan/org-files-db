@@ -289,6 +289,8 @@ pub(crate) fn skip_cause(error: &IndexerError) -> String {
         IndexerError::UnstableFileSnapshot { .. } => {
             "file changed while it was being read".to_string()
         }
+        // The diagnostic names the path, so only the I/O cause is repeated.
+        IndexerError::Discover { source, .. } => source.to_string(),
         other => other.to_string(),
     }
 }

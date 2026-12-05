@@ -689,11 +689,17 @@ fn ad_hoc_source_errors_report_kind_and_path() {
     let tree = Tree::new("ad-hoc-source-errors");
     fs::write(tree.path("invalid.org"), [b'*', b' ', 0xff, b'\n']).unwrap();
     write_file(&tree.path("bad.toml"), "db_path = [");
+    std::os::unix::fs::symlink("loop", tree.path("loop")).unwrap();
     for (args, kind, path) in [
         (
             source_args(&tree, &["missing.org"], false),
             "io",
             Some(tree.path("missing.org")),
+        ),
+        (
+            source_args(&tree, &["loop"], true),
+            "io",
+            Some(tree.path("loop")),
         ),
         (
             source_args(&tree, &["missing-dir"], true),

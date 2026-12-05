@@ -199,6 +199,151 @@ fn bad_discovered_files_are_skipped_with_rebuild_warning() {
     assert_eq!(stderr(&output), stderr(&rebuild));
 }
 
+/// Makes the directory `path` listable but not searchable (`r` without `x`) and
+/// reports whether its entries can no longer be stat'ed; root ignores modes.
+fn make_unsearchable(path: &Path) -> bool {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    let searchable = fs::read_dir(path)
+        .unwrap()
+        .all(|entry| fs::symlink_metadata(entry.unwrap().path()).is_ok());
+    if searchable {
+        eprintln!(
+            "note: {} stays searchable (running as root?); skipping that case",
+            path.display()
+        );
+    }
+    !searchable
+}
+
+/// An entry below a directory source that cannot be read or stat'ed is skipped
+/// with a warning by ad-hoc runs, while `rebuild` fails with kind `io` and keeps
+/// the existing index.
+#[test]
+fn unreadable_discovered_entries_skip_ad_hoc_and_fail_rebuild() {
+    type BreakEntry = fn(&Fixture) -> Option<&'static str>;
+    let cases: [(&str, BreakEntry); 3] = [
+        ("symlink-loop", |fixture| {
+            std::os::unix::fs::symlink("loop.org", fixture.path("notes/loop.org")).unwrap();
+            Some("notes/loop.org")
+        }),
+        ("locked-dir", |fixture| {
+            fixture.write("notes/locked/c.org", b"* C\n");
+            make_unreadable(&fixture.path("notes/locked")).then_some("notes/locked")
+        }),
+        ("unsearchable-dir", |fixture| {
+            fixture.write("notes/listed/d.txt", b"");
+            make_unsearchable(&fixture.path("notes/listed")).then_some("notes/listed/d.txt")
+        }),
+    ];
+    for (name, break_entry) in cases {
+        let fixture = Fixture::new(&format!("unreadable-entry-{name}"));
+        fixture.write("notes/a.org", b"* A\n");
+        fixture.write("notes/sub/b.org", b"* B\n");
+        fixture.write(
+            "config.toml",
+            format!(
+                "db_path = {:?}\n\n[search]\nfts5_enabled = false\n\n[[dirs]]\npath = \"notes\"\nrecursive = true\n",
+                fixture.path("db/index.sqlite"),
+            )
+            .as_bytes(),
+        );
+        let rebuild = fixture.run(&["rebuild", "--config", "config.toml"]);
+        assert!(rebuild.status.success(), "{name}: {}", stderr(&rebuild));
+        let index_state = || {
+            let files = fixture.run(&["query", "--config", "config.toml", "(files)"]);
+            let status = fixture.run(&["status", "--config", "config.toml"]);
+            (
+                stdout_json(&files),
+                stdout_json(&status)["generation"].clone(),
+            )
+        };
+        let before = index_state();
+
+        let Some(relative) = break_entry(&fixture) else {
+            continue;
+        };
+        let entry = fixture.path(relative).display().to_string();
+
+        // Persistent indexing fails and writes nothing.
+        let rebuild = fixture.run(&[
+            "--error-format",
+            "json",
+            "rebuild",
+            "--config",
+            "config.toml",
+        ]);
+        assert_eq!(
+            rebuild.status.code(),
+            Some(1),
+            "{name}: {}",
+            stderr(&rebuild)
+        );
+        assert_eq!(
+            stderr(&rebuild).lines().count(),
+            1,
+            "{name}: {}",
+            stderr(&rebuild)
+        );
+        let error: Value = serde_json::from_str(stderr(&rebuild).trim()).unwrap();
+        assert_eq!(error["error"]["kind"], "io", "{name}: {error}");
+        assert_eq!(error["error"]["path"], entry, "{name}: {error}");
+        assert!(
+            error["error"]["message"].as_str().unwrap().contains(&entry),
+            "{name}: {error}"
+        );
+        assert_eq!(index_state(), before, "{name}");
+
+        // Ad-hoc runs skip the entry with one warning, for every target.
+        let warning = format!("warning: {entry}: skipped: ");
+        let query = fixture.run(&["query", "--source", "notes", "--recursive", "(files)"]);
+        assert_eq!(
+            file_paths(&stdout_json(&query)),
+            [
+                fixture.path("notes/a.org").display().to_string(),
+                fixture.path("notes/sub/b.org").display().to_string(),
+            ],
+            "{name}"
+        );
+        let text = stderr(&query);
+        assert!(
+            text.starts_with(&warning) && text.lines().count() == 1,
+            "{name}: {text}"
+        );
+        for args in [
+            &["search", "--source", "notes", "--recursive", "A"][..],
+            &["query", "--source", "notes", "--recursive", "(fs-files)"],
+        ] {
+            let output = fixture.run(args);
+            assert!(
+                output.status.success(),
+                "{name} {args:?}: {}",
+                stderr(&output)
+            );
+            assert_eq!(stderr(&output), text, "{name} {args:?}");
+        }
+        let json = fixture.run(&[
+            "--error-format",
+            "json",
+            "query",
+            "--source",
+            "notes",
+            "--recursive",
+            "(files)",
+        ]);
+        assert!(json.status.success(), "{name}: {}", stderr(&json));
+        let warning: Value = serde_json::from_str(stderr(&json).trim()).unwrap();
+        assert_eq!(warning["warning"]["path"], entry, "{name}: {warning}");
+        assert_eq!(
+            format!(
+                "warning: {entry}: {}\n",
+                warning["warning"]["message"].as_str().unwrap()
+            ),
+            text,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn filesystem_queries_read_no_org_content() {
     let fixture = Fixture::new("fs-no-content");
