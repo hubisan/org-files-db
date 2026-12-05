@@ -9,8 +9,8 @@ Rust CLI that indexes Org files into SQLite and answers queries over them.
   `ticket > spec > conversation`. See `docs/agents/issue-tracker.md`.
 - Stable context, goals, non-goals: `.project/tasks/project-context.org`. Public facts:
   `docs/README.org`. Later phases and backlog are GitHub issues.
-- Implementation, review, model routing, correction budget or completion workflow: read
-  `docs/agents/WORKFLOW.md`.
+- Workflow, roles, model profiles ("Model Economy" / "Model Business"), correction budget
+  and completion: `docs/agents/WORKFLOW.md`.
 - Read history (`.project/tasks/archive/`, `.project/notes/`, `CHANGELOG.org`) only when the
   active issue requires it. Ignore `.project/manual-tests/`, `.project/local/` and
   `old-files/` unless asked.
@@ -23,8 +23,8 @@ Rust CLI that indexes Org files into SQLite and answers queries over them.
 - Small, focused changes; no unrelated refactors. Do not change dependencies unless asked.
 - Never touch secrets, `.env`, production configs or credentials.
 - Branches: `<type>/<slug>` with `feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `ci`,
-  `chore`. Commits: Conventional Commits, English. Add `Refs: #<issue>`. Do not merge unless
-  asked.
+  `chore`, unless the session prescribes a branch. Commits: Conventional Commits, English.
+  Add `Refs: #<issue>`. Merge only when the user asks.
 - Ask only for unclear scope, risky or irreversible choices; otherwise state a small
   assumption and continue.
 
@@ -48,16 +48,10 @@ Emacs Lisp, diary expressions or `.dir-locals.el` forms from project files.
 
 ## Agent skills
 
-### Issue tracker
+Skills live in `.claude/skills/`; `docs/agents/WORKFLOW.md` says when to use which.
 
-Issues and specs are GitHub issues in `hubisan/org-files-db`. See `docs/agents/issue-tracker.md`.
+- Issue tracker: GitHub issues in `hubisan/org-files-db`, see `docs/agents/issue-tracker.md`.
+- Triage labels: see `docs/agents/triage-labels.md`.
+- Domain docs: created lazily, see `docs/agents/domain.md`.
 
-### Triage labels
-
-Use the default mattpocock/skills vocabulary. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context repo; domain docs are created lazily. See `docs/agents/domain.md`.
-
-This block belongs in `AGENTS.md`; `CLAUDE.md` only imports it.
+`CLAUDE.md` only imports this file; edit `AGENTS.md`.
