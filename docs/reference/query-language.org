@@ -85,13 +85,13 @@ Quote the complete query expression in a normal shell. This prevents the shell f
 
 The outer target controls the result domain.
 
-| Target     | Returns                                            | Predicates                                                                  |
-|------------+----------------------------------------------------+-----------------------------------------------------------------------------|
-| [[#headings][~headings~]] | Real headings and one synthetic root for each file | Heading, file metadata, tag, property, keyword and link relation predicates |
-| [[#files][~files~]]    | File objects                                       | [[#file-target-predicates][File-target predicates]]                                                      |
-| [[#links][~links~]]    | Stored link objects                                | [[#link-predicates][Link predicates]]                                                             |
-| [[#fs-files-and-fs-dirs][~fs-files~]] | Regular files from the metadata index              | ~name~, ~file-name~, ~path~, ~parent~, ~extension~                          |
-| [[#fs-files-and-fs-dirs][~fs-dirs~]]  | Directories from the metadata index                | ~name~, ~path~, ~parent~                                                    |
+| Target   | Returns                                            | Predicates                                                                  |
+|----------+----------------------------------------------------+-----------------------------------------------------------------------------|
+| [[#headings][headings]] | Real headings and one synthetic root for each file | Heading, file metadata, tag, property, keyword and link relation predicates |
+| [[#files][files]]    | File objects                                       | [[#file-target-predicates][File-target predicates]]                                                      |
+| [[#links][links]]    | Stored link objects                                | [[#link-predicates][Link predicates]]                                                             |
+| [[#fs-files-and-fs-dirs][fs-files]] | Regular files from the metadata index              | ~name~, ~file-name~, ~path~, ~parent~, ~extension~                          |
+| [[#fs-files-and-fs-dirs][fs-dirs]]  | Directories from the metadata index                | ~name~, ~path~, ~parent~                                                    |
 
 ** ~headings~
 :PROPERTIES:
@@ -188,13 +188,13 @@ Each name links to its details.
 :CUSTOM_ID: options
 :END:
 
-| Option                | Values                                 | Effect                                                                            |
-|-----------------------+----------------------------------------+-----------------------------------------------------------------------------------|
-| [[#exact][~:exact~]]              | ~t~, ~nil~                             | Exact text matching                                                               |
-| [[#regexp][~:regexp~]]             | ~t~, ~nil~                             | Regular-expression matching                                                       |
-| ~:inherit~            | ~t~, ~nil~                             | Use inherited [[#tag-matching][tags]], [[#property-matching][properties]] or [[#keyword-matching][keywords]] in heading queries. The default is ~t~ |
-| ~:match~              | ~:any~, ~:all~                         | Match any or all [[#tag-matching][tags]]. The default is ~:any~                                      |
-| ~:from~, ~:to~, ~:on~ | [[#date-and-time-values][Dates, datetimes, ~today~, day offsets]] | Limit [[#timestamp-predicates][timestamp predicates]]                                                        |
+| Option                | Values                               | Effect                                                                            |
+|-----------------------+--------------------------------------+-----------------------------------------------------------------------------------|
+| [[#exact][:exact]]                | ~t~, ~nil~                           | Exact text matching                                                               |
+| [[#regexp][:regexp]]               | ~t~, ~nil~                           | Regular-expression matching                                                       |
+| ~:inherit~            | ~t~, ~nil~                           | Use inherited [[#tag-matching][tags]], [[#property-matching][properties]] or [[#keyword-matching][keywords]] in heading queries. The default is ~t~ |
+| ~:match~              | ~:any~, ~:all~                       | Match any or all [[#tag-matching][tags]]. The default is ~:any~                                      |
+| ~:from~, ~:to~, ~:on~ | [[#date-and-time-values][Dates, datetimes, today, day offsets]] | Limit [[#timestamp-predicates][timestamp predicates]]                                                        |
 
 * Boolean expressions
 :PROPERTIES:
