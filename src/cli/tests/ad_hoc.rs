@@ -421,6 +421,55 @@ fn ad_hoc_lists_database_named_files() {
 }
 
 #[test]
+fn ad_hoc_filesystem_queries_skip_org_content() {
+    let tree = Tree::new("ad-hoc-fs-skip-org");
+    fs::write(tree.path("notes/invalid.org"), [b'*', b' ', 0xff, b'\n']).unwrap();
+    let reference = config_args(&tree.reference("fs-only", &[], &[("notes", true)], ""));
+    let ad_hoc = source_args(&tree, &["notes"], true);
+    let restriction = tree.path("ref/fs-restriction.json");
+    write_file(
+        &restriction,
+        &serde_json::to_string(&[tree.path("notes/readme.txt"), tree.path("notes/sub")]).unwrap(),
+    );
+    let restriction = restriction.display().to_string();
+    let mut restricted_non_empty = false;
+    for query in ["(fs-files)", "(fs-dirs)"] {
+        for hidden in [false, true] {
+            for spec in [None, Some(FILESYSTEM_SPEC)] {
+                for restricted in [false, true] {
+                    let mut extra = format_args(spec);
+                    if hidden {
+                        extra.push("--hidden");
+                    }
+                    if restricted {
+                        extra.extend(["--restrict-files-json", &restriction]);
+                    }
+                    let expected = run_json(query_args(&reference, query, &extra));
+                    let actual = run_json(query_args(&ad_hoc, query, &extra));
+                    assert_eq!(
+                        normalize(&actual),
+                        normalize(&expected),
+                        "{query} {extra:?}"
+                    );
+                    restricted_non_empty |= restricted && result_count(&actual) > 0;
+                }
+            }
+        }
+    }
+    assert!(restricted_non_empty);
+
+    // An explicit `.org` source whose content is bad does not fail filesystem queries.
+    fs::write(tree.path("bad.org"), [b'*', b' ', 0xff, b'\n']).unwrap();
+    let bad = source_args(&tree, &["bad.org"], false);
+    for query in ["(fs-files)", "(fs-dirs)"] {
+        run_json(query_args(&bad, query, &[]));
+    }
+    let error = run_cli_output(query_args(&bad, "(headings)", &[]))
+        .expect_err("Org queries still read explicit Org content");
+    assert_eq!((error.kind(), error.exit_code()), ("source-invalid", 1));
+}
+
+#[test]
 fn ad_hoc_empty_directory_returns_only_itself() {
     let tree = Tree::new("ad-hoc-empty-dir");
     fs::create_dir_all(tree.path("empty")).unwrap();

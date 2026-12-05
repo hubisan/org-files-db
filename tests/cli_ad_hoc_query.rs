@@ -200,6 +200,54 @@ fn bad_discovered_files_are_skipped_with_rebuild_warning() {
 }
 
 #[test]
+fn filesystem_queries_read_no_org_content() {
+    let fixture = Fixture::new("fs-no-content");
+    fixture.write("notes/good.org", b"* Good\n");
+    fixture.write("notes/invalid.org", b"* Bad \xff\n");
+    fixture.write("notes/locked.org", b"* Locked\n");
+    make_unreadable(&fixture.path("notes/locked.org"));
+    for query in ["(fs-files)", "(fs-dirs)"] {
+        let output = fixture.run(&["query", "--source", "notes", query]);
+        assert!(output.status.success(), "{query}: {}", stderr(&output));
+        assert_eq!(stderr(&output), "", "{query}");
+    }
+    let output = fixture.run(&["query", "--source", "notes", "(files)"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("skipped: file is not valid UTF-8"));
+
+    fixture.write("locked-explicit.org", b"* Locked\n");
+    if make_unreadable(&fixture.path("locked-explicit.org")) {
+        let output = fixture.run(&[
+            "--error-format",
+            "json",
+            "query",
+            "--source",
+            "locked-explicit.org",
+            "(fs-files)",
+        ]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let output = fixture.run(&[
+            "--error-format",
+            "json",
+            "query",
+            "--source",
+            "locked-explicit.org",
+            "(headings)",
+        ]);
+        assert_eq!(output.status.code(), Some(1));
+        let error: Value = serde_json::from_str(&stderr(&output)).unwrap();
+        assert_eq!(error["error"]["kind"], "io");
+        assert_eq!(
+            error["error"]["path"],
+            fixture.path("locked-explicit.org").display().to_string()
+        );
+    }
+    let output = fixture.run(&["query", "--source", "notes/invalid.org", "(fs-dirs)"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
 fn ad_hoc_error_precedence_reports_exactly_one_error() {
     let fixture = Fixture::new("precedence");
     fixture.write("bad.toml", b"db_path = [");

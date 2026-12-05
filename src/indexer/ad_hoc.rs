@@ -72,6 +72,10 @@ impl Error for AdHocSourceError {}
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AdHocIndexOptions {
     pub(crate) fts: FtsBuild,
+    /// Read and parse Org files. `false` builds only filesystem metadata: no
+    /// file content is read, so explicit `.org` sources cannot fail and no
+    /// skip warning is written.
+    pub(crate) org_content: bool,
 }
 
 #[derive(Debug)]
@@ -175,11 +179,44 @@ pub(crate) fn ad_hoc_config(base: &Config, sources: &AdHocSources, cwd: &Path) -
 }
 
 impl<P: OrgParserCore> Indexer<P> {
+    /// Reads and parses discovered Org files; an explicit `.org` source that fails is fatal.
+    fn prepare_ad_hoc_org_files(
+        &self,
+        files: Vec<DiscoveredOrgFile>,
+        config: &Config,
+        sources: &AdHocSources,
+    ) -> Result<(Vec<PreparedFile>, Vec<IndexDiagnostic>), AdHocIndexError> {
+        let (files, failures) = self.prepare_org_files(files, config);
+        let mut fatal: Option<(usize, AdHocSourceError)> = None;
+        let mut diagnostics = Vec::new();
+        for failure in &failures {
+            let explicit = sources.sources.iter().position(|source| {
+                source.kind == AdHocSourceKind::OrgFile && source.canonical == failure.path
+            });
+            match explicit {
+                Some(index) if fatal.as_ref().is_none_or(|(first, _)| index < *first) => {
+                    let source = &sources.sources[index];
+                    fatal = Some((
+                        index,
+                        explicit_source_error(&source.supplied, &failure.error),
+                    ));
+                }
+                Some(_) => {}
+                None => diagnostics.push(failure.skip_diagnostic()),
+            }
+        }
+        if let Some((_, error)) = fatal {
+            return Err(AdHocIndexError::Source(error));
+        }
+        Ok((files, diagnostics))
+    }
+
     /// Indexes `config`'s sources into a new in-memory database.
     ///
-    /// An explicit `.org` source that cannot be read or parsed fails the
-    /// build; the first one in command-line order is reported. Every other
-    /// failed file is skipped with the `rebuild` warning.
+    /// With `org_content`, an explicit `.org` source that cannot be read or
+    /// parsed fails the build; the first one in command-line order is
+    /// reported. Every other failed file is skipped with the `rebuild`
+    /// warning. Without it, no Org file is read.
     pub(crate) fn build_ad_hoc_index(
         &self,
         config: &Config,
@@ -203,28 +240,11 @@ impl<P: OrgParserCore> Indexer<P> {
             )));
         }
 
-        let (files, failures) = self.prepare_org_files(discovery.files, config);
-        let mut fatal: Option<(usize, AdHocSourceError)> = None;
-        let mut diagnostics = Vec::new();
-        for failure in &failures {
-            let explicit = sources.sources.iter().position(|source| {
-                source.kind == AdHocSourceKind::OrgFile && source.canonical == failure.path
-            });
-            match explicit {
-                Some(index) if fatal.as_ref().is_none_or(|(first, _)| index < *first) => {
-                    let source = &sources.sources[index];
-                    fatal = Some((
-                        index,
-                        explicit_source_error(&source.supplied, &failure.error),
-                    ));
-                }
-                Some(_) => {}
-                None => diagnostics.push(failure.skip_diagnostic()),
-            }
-        }
-        if let Some((_, error)) = fatal {
-            return Err(AdHocIndexError::Source(error));
-        }
+        let (files, diagnostics) = if options.org_content {
+            self.prepare_ad_hoc_org_files(discovery.files, config, sources)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let mut entries = discovery.filesystem_entries;
         add_explicit_file_entries(&mut entries, sources);

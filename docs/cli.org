@@ -693,6 +693,8 @@ orgfdb query --source ~/Downloads --recursive '(fs-files (extension "pdf"))'
 
 Heading body text is always stored, so ~has-text~ works whatever the configuration says. The ad-hoc index has no full-text index and no link resolution. Discovery excludes no database files, SQLite sidecars or presentation caches: a file named ~org-files-db.sqlite~ inside a source directory is an ordinary file there.
 
+Filesystem queries (~fs-files~, ~fs-dirs~) skip Org parsing and read no Org file content: they build only the filesystem metadata, a bad ~.org~ file gives no warning, and an unreadable or invalid explicit ~.org~ source does not fail them. Their results equal those of a parsed run.
+
 The command writes no file. The configured database and the presentation-view cache are neither opened nor created, and SQLite keeps its temporary storage in memory.
 
 *** Links
@@ -712,11 +714,11 @@ Sources you name must be delivered; discovered files are best effort.
 An explicit file that is not parsed as Org cannot fail: it is listed in ~fs-files~ from its metadata alone, even when its content is unreadable.
 
 - A missing explicit source, an inaccessible explicit directory, or a path that is neither a regular file nor a directory fails with ~io~.
-- An explicit ~.org~ file fails with ~io~ when it cannot be read or changes while it is read, and with ~source-invalid~ when it is not valid UTF-8 or cannot be parsed.
+- When the query targets ~headings~, ~files~ or ~links~, an explicit ~.org~ file fails with ~io~ when it cannot be read or changes while it is read, and with ~source-invalid~ when it is not valid UTF-8 or cannot be parsed.
 - Both errors carry the absolute path of the named source, resolved lexically against the current working directory without following symlinks, and use the cause text of the ~rebuild~ warning, for example ~/path/to/file.org: file is not valid UTF-8~.
-- A discovered file with any of these problems is skipped with the ~rebuild~ warning on stderr (see [[*Unreadable or unparsable files][Unreadable or unparsable files]]), and the query succeeds.
+- When the query targets ~headings~, ~files~ or ~links~, a discovered file with any of these problems is skipped with the ~rebuild~ warning on stderr (see [[*Unreadable or unparsable files][Unreadable or unparsable files]]), and the query succeeds.
 
-The first failure wins and exactly one error is written, also with ~--error-format json~. The order is: Clap usage errors, configuration errors, query parsing and validation including the link rule, explicit sources in command-line order, then explicit file content.
+The first failure wins and exactly one error is written, also with ~--error-format json~. The order is: Clap usage errors, configuration errors, query parsing and validation including the link rule, explicit sources in command-line order, then explicit file content, which only Org targets read.
 
 *** Configuration
 

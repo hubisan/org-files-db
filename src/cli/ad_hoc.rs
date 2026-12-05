@@ -52,7 +52,7 @@ pub(super) struct AdHocQuery<'a> {
 
 /// Runs a query over the named sources. Errors follow the ad-hoc precedence:
 /// configuration, query, explicit sources in command-line order, then
-/// explicit file content.
+/// explicit file content (Org targets only; filesystem queries read none).
 pub(super) fn run_ad_hoc_query(
     request: AdHocQuery<'_>,
     error_format: ErrorFormat,
@@ -88,6 +88,7 @@ pub(super) fn run_ad_hoc_query(
             &sources,
             AdHocIndexOptions {
                 fts: FtsBuild::Disabled,
+                org_content: !validated.target().is_filesystem(),
             },
         )
         .map_err(|error| match error {
