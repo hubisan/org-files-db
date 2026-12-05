@@ -1,133 +1,128 @@
 #+TITLE: Presentation Output Reference
 #+STARTUP: showall
 
-This document describes the current presentation interface for structural queries.
+Presentation output gives a client, such as the Emacs client, prepared table rows for a structural query. Rust selects the column values, sorts the rows, computes widths, truncation, and padding, and assigns semantic roles. Clients keep styling and actions.
 
-The interface has two public paths:
+There are two public paths: a one-shot ~orgfdb query --format presentation-json~ call, or a registered view that ~orgfdb view~ keeps up to date for a long-running client.
 
-- one-shot ~orgfdb query --format presentation-json~ output
-- session-local materialized views through ~orgfdb view~
+* Contents
+:PROPERTIES:
+:CUSTOM_ID: contents
+:END:
 
-Rust prepares UI-independent rows, layout text, and semantic roles.
+- [[#quick-example][Quick example]]
+- [[#columns][Columns]]
+- [[#column-options][Column options]]
+- [[#spec-keys][Spec keys]]
+- [[#presentationspec][PresentationSpec]]
+- [[#supported-columns][Supported columns]]
+- [[#value-extraction-and-include-inference][Value extraction and include inference]]
+- [[#row-expansion][Row expansion]]
+- [[#result-representation][Result representation]]
+- [[#sorting][Sorting]]
+- [[#widths-truncation-and-padding][Widths, truncation, and padding]]
+- [[#semantic-roles][Semantic roles]]
+- [[#presentation-json-version-3][Presentation JSON version 3]]
+- [[#public-cli-paths][Public CLI paths]]
+- [[#stable-emacs-integration-boundary][Stable Emacs integration boundary]]
+- [[#compatibility-boundary][Compatibility boundary]]
+- [[#design-notes][Design notes]]
 
-Clients keep UI-specific styling and actions outside the presentation specification.
+* Quick example
+:PROPERTIES:
+:CUSTOM_ID: quick-example
+:END:
 
-* Compatibility boundary
+This ~PresentationSpec~ shows one row for each tag of each heading, with the tag, the outline path, and the file name without extension:
 
-The existing structural-query JSON interface remains unchanged:
-
-#+begin_src sh
-orgfdb query --format json ...
+#+begin_src json
+{
+  "columns": [
+    {"name": "tag", "width": {"mode": "max", "value": 20}},
+    {"name": "outline-path", "width": {"mode": "max", "value": 80}},
+    {"name": "file-name", "strip_extension": true}
+  ],
+  "sort": [{"column": "tag", "direction": "asc"}],
+  "row_source": {"kind": "tags"}
+}
 #+end_src
 
-For example:
+Pass it with ~--presentation-spec-json~ to ~orgfdb query --format presentation-json~ or to ~orgfdb view register~, together with a query such as ~'(headings (not (done)))'~. See [[#public-cli-paths][Public CLI paths]].
 
-#+begin_src sh
-orgfdb query --format json '(headings)'
-#+end_src
+Each row of the response refers to its query result and holds one cell per column. A cell holds the complete ~search_text~, the truncated and padded ~display_text~, and a semantic role. See [[#presentation-json-version-3][Presentation JSON version 3]].
 
-~presentation-json~ is a separate opt-in representation.
+* Columns
+:PROPERTIES:
+:CUSTOM_ID: columns
+:END:
 
-It does not replace the normal query JSON contract.
+Use these names in the ~name~ field of a column and in the ~column~ field of a sort rule. [[#supported-columns][Supported columns]] adds the inferred include and the semantic role of each column. [[#value-extraction-and-include-inference][Value extraction]] has the value rules.
 
-Read [[./query-json.org][Query JSON Contract]] for the stable normal query response.
+| Column                | Targets                                   | Shows                                                                        | Notes                                 |
+|-----------------------+-------------------------------------------+------------------------------------------------------------------------------+---------------------------------------|
+| ~title~               | headings                                  | heading title                                                                |                                       |
+| ~todo-keyword~        | headings                                  | TODO keyword                                                                 | role ~todo~ or ~done~                 |
+| ~todo-type~           | headings                                  | TODO type: ~open~ or ~closed~                                                |                                       |
+| ~priority~            | headings                                  | priority                                                                     |                                       |
+| ~outline-path~        | headings                                  | outline path of the heading                                                  | option [[#outline-path-specification][outline_path]]                   |
+| ~tags~                | headings, files                           | effective heading tags or file tags, joined with commas                      |                                       |
+| ~scheduled-raw~       | headings                                  | raw ~SCHEDULED~ text                                                         |                                       |
+| ~deadline-raw~        | headings                                  | raw ~DEADLINE~ text                                                          |                                       |
+| ~closed-raw~          | headings                                  | raw ~CLOSED~ text                                                            |                                       |
+| ~file-title~          | headings, files                           | source file title                                                            |                                       |
+| ~file-name~           | headings, files, links, fs-files, fs-dirs | file name, or entry name for filesystem targets                              | option [[#extension-stripping][strip_extension]]                |
+| ~file-path~           | headings, files, links, fs-files, fs-dirs | file path, or entry path for filesystem targets                              | options [[#home-abbreviation][abbreviate_home]], [[#path-depth][depth]]        |
+| ~file-dir~            | headings, files, links, fs-files, fs-dirs | directory of the file, or parent directory of the entry, with a trailing ~/~ | options [[#home-abbreviation][abbreviate_home]], [[#path-depth][depth]]        |
+| ~line-number~         | headings, files, links                    | line number                                                                  | sorts numerically                     |
+| ~link-type~           | links                                     | link type                                                                    |                                       |
+| ~link-target~         | links                                     | authored link target (~raw_target~)                                          |                                       |
+| ~link-description~    | links                                     | link description (~raw_description~)                                         |                                       |
+| ~resolution-status~   | links                                     | link resolution status                                                       |                                       |
+| ~source-outline-path~ | links                                     | outline path of the link source                                              | option [[#outline-path-specification][outline_path]]                   |
+| ~target-outline-path~ | links                                     | outline path of the link target                                              | option [[#outline-path-specification][outline_path]]                   |
+| ~tag~                 | headings, files                           | one tag per row                                                              | needs row source [[#tags][tags]]                 |
+| ~property-name~       | headings, files                           | one effective property name per row                                          | needs row source [[#effective-properties][effective-properties]] |
+| ~property-value~      | headings, files                           | one effective property value per row                                         | needs row source [[#effective-properties][effective-properties]] |
+| ~keyword-name~        | headings, files                           | one keyword name per row                                                     | needs row source [[#keywords][keywords]]             |
+| ~keyword-value~       | headings, files                           | one keyword value per row                                                    | needs row source [[#keywords][keywords]]             |
 
-* Public CLI paths
+* Column options
+:PROPERTIES:
+:CUSTOM_ID: column-options
+:END:
 
-** One-shot presentation query
+A column object holds ~name~ and these optional fields. See [[#column-specification][Column specification]].
 
-Use ~presentation-json~ when a client needs prepared presentation rows without a registered view.
+| Option          | Columns                                                      | Values                                                                                            | What it does                                                      |
+|-----------------+--------------------------------------------------------------+---------------------------------------------------------------------------------------------------+-------------------------------------------------------------------|
+| [[#width-specification][width]]           | all                                                          | ~{"mode":"auto"}~ (default), ~{"mode":"max","value":N}~, ~{"mode":"fixed","value":N}~             | Sets the column width: widest value, at most ~N~, or exactly ~N~. |
+| [[#truncation-specification][truncate]]        | all                                                          | ~position~: ~left~, ~middle~, ~right~ (default); ~marker~: a string, default ~…~                  | Sets where a long value is cut and which marker shows the cut.    |
+| [[#outline-path-specification][outline_path]]    | ~outline-path~, ~source-outline-path~, ~target-outline-path~ | ~separator~ (default ~" » "~), ~include_root~ (default ~false~), ~include_match~ (default ~true~) | Changes the rendered outline path.                                |
+| [[#home-abbreviation][abbreviate_home]] | ~file-path~, ~file-dir~                                      | ~true~, ~false~ (default)                                                                         | Shows a path under ~HOME~ as =~/...=.                             |
+| [[#extension-stripping][strip_extension]] | ~file-name~                                                  | ~true~, ~false~ (default)                                                                         | Shows the name without its last extension.                        |
+| [[#path-depth][depth]]           | ~file-path~, ~file-dir~                                      | an integer of at least ~1~                                                                        | Shows only the first ~N~ directory components.                    |
 
-#+begin_src sh
-orgfdb query \
-  --format presentation-json \
-  --presentation-spec-json '{"columns":[{"name":"title"}]}' \
-  '(headings)'
-#+end_src
+~abbreviate_home~, ~strip_extension~, and ~depth~ do not change sorting, action records, or the ~files~ table; these keep the complete value. ~width~, ~truncate~, and ~depth~ change only ~display_text~, so ~search_text~ keeps the complete value.
 
-Only ~orgfdb query~ accepts ~--format presentation-json~.
+* Spec keys
+:PROPERTIES:
+:CUSTOM_ID: spec-keys
+:END:
 
-~--presentation-spec-json~ is required with this format.
+A ~PresentationSpec~ is a JSON object with these keys. See [[#presentationspec][PresentationSpec]].
 
-The CLI rejects ~--presentation-spec-json~ with normal ~--format json~ output.
-
-~--output~, ~--restrict-files-json~, ~--config~, ~--expect-database-id~, and ~--expect-generation~ keep their normal query meanings.
-
-Org targets accept ~--include~, which adds no data to the slim action records. Presentation infers the includes it needs for columns, sort rules, and the row source. Filesystem targets use flat output with no includes.
-
-The query runs once and returns one complete ~presentation-json~ response.
-
-The response uses compact JSON and ends with one newline.
-
-** Registered presentation views
-
-Use registered views for expensive views that a long-running client reads repeatedly.
-
-The watcher owns the view registry and materialized presentation cache.
-
-Start the watcher before view commands:
-
-#+begin_src sh
-orgfdb watch --config ./org-files-db.toml
-#+end_src
-
-Register one view definition:
-
-#+begin_src sh
-orgfdb view register \
-  --config ./org-files-db.toml \
-  --output flat \
-  --include path \
-  --presentation-spec-json '{"columns":[{"name":"title"},{"name":"file-path"}]}' \
-  agenda \
-  '(headings (not (done)))'
-#+end_src
-
-Read the current materialized payload:
-
-#+begin_src sh
-orgfdb view read \
-  --config ./org-files-db.toml \
-  agenda
-#+end_src
-
-~view read~ returns the same ~presentation-json~ payload shape as the one-shot path.
-
-The registry exists only for the active watcher session.
-
-A client must register its views again after a new watcher session starts.
-
-The public client boundary is the ~orgfdb view~ CLI.
-
-Clients must not depend on cache file paths or the private control protocol.
-
-Read [[../cli.org][CLI Reference]] for ~view register~, ~view show~, ~view read~, and ~view remove~ behavior.
-
-* Stable Emacs integration boundary
-
-The Emacs client registers its predefined structural views through ~orgfdb view register~.
-
-It reads candidates through ~orgfdb view read~.
-
-It uses each row's ~result_index~ to reach the action record of the original result.
-
-It loads anything beyond that record on demand, by id, after the user selected a candidate (see "Loading more data by id").
-
-It uses ~search_text~ for matching and ~display_text~ for visible candidate text.
-
-It maps semantic roles to Emacs faces.
-
-Emacs does not recalculate sorting, widths, truncation, padding, or outline paths.
-
-Emacs also does not read or write presentation cache files directly.
-
-The client can use the one-shot presentation query for views that do not need materialization.
+| Key        | Required | Default    | What it does                                                                                       |
+|------------+----------+------------+----------------------------------------------------------------------------------------------------|
+| [[#column-specification][columns]]    | yes      | none       | Lists the displayed columns, at least one.                                                         |
+| [[#sort-specification][sort]]       | no       | empty list | Lists sort rules. They run in order. A sort column does not need to be displayed.                  |
+| [[#row-source-specification][row_source]] | no       | ~null~     | Creates one row per tag, effective property, or keyword. Only heading and file queries support it. |
 
 * ~PresentationSpec~
+:PROPERTIES:
+:CUSTOM_ID: presentationspec
+:END:
 
-One ~PresentationSpec~ defines UI-independent presentation work.
-
-The top-level JSON object contains:
+One ~PresentationSpec~ defines UI-independent presentation work. The top-level JSON object contains:
 
 #+begin_example
 PresentationSpec
@@ -136,17 +131,14 @@ PresentationSpec
   row_source
 #+end_example
 
-~columns~ is required and must contain at least one column.
+~columns~ is required and must contain at least one column. ~sort~ defaults to an empty list. ~row_source~ defaults to ~null~.
 
-~sort~ defaults to an empty list.
-
-~row_source~ defaults to ~null~.
-
-Unknown fields and unknown enum values are errors.
-
-The CLI also validates every column against the structural query target.
+Unknown fields and unknown enum values are errors. The CLI also validates every column against the structural query target.
 
 ** Column specification
+:PROPERTIES:
+:CUSTOM_ID: column-specification
+:END:
 
 A displayed column can use this shape:
 
@@ -163,21 +155,19 @@ A displayed column can use this shape:
 }
 #+end_src
 
-~name~ selects one public presentation column.
+~name~ selects one public presentation column. ~width~ defaults to ~{"mode":"auto"}~. ~truncate~ is optional.
 
-~width~ defaults to ~{"mode":"auto"}~.
+The other options are optional and valid only for some columns:
 
-~truncate~ is optional.
-
-~outline_path~ is valid only for outline-path columns.
-
-~abbreviate_home~ is optional and valid only for ~file-path~ and ~file-dir~.
-
-~strip_extension~ is optional and valid only for ~file-name~.
-
-~depth~ is optional and valid only for ~file-path~ and ~file-dir~.
+- ~outline_path~: only outline-path columns.
+- ~abbreviate_home~: only ~file-path~ and ~file-dir~.
+- ~strip_extension~: only ~file-name~.
+- ~depth~: only ~file-path~ and ~file-dir~.
 
 ** Width specification
+:PROPERTIES:
+:CUSTOM_ID: width-specification
+:END:
 
 The supported width modes are:
 
@@ -185,23 +175,16 @@ The supported width modes are:
 - ~max~ with a positive ~value~
 - ~fixed~ with a positive ~value~
 
-~auto~ uses the largest complete value width in that column.
+~auto~ uses the largest complete value width in that column. ~max N~ uses the smaller value between the natural width and ~N~. ~fixed N~ always uses ~N~.
 
-~max N~ uses the smaller value between the natural width and ~N~.
-
-~fixed N~ always uses ~N~.
-
-Width values count Unicode scalar values.
-
-They do not use terminal display width or Emacs display width.
+Width values count Unicode scalar values. They do not use terminal display width or Emacs display width.
 
 ** Truncation specification
+:PROPERTIES:
+:CUSTOM_ID: truncation-specification
+:END:
 
-The optional truncation object contains ~position~ and ~marker~.
-
-~position~ defaults to ~right~.
-
-~marker~ defaults to ~…~.
+The optional truncation object contains ~position~ and ~marker~. ~position~ defaults to ~right~. ~marker~ defaults to ~…~.
 
 The supported positions are:
 
@@ -209,13 +192,12 @@ The supported positions are:
 - ~middle~
 - ~right~
 
-An empty marker performs hard truncation.
-
-The marker counts inside the configured column width.
-
-If the marker is at least as wide as the column, the marker prefix fills the column.
+An empty marker performs hard truncation. The marker counts inside the configured column width. If the marker is at least as wide as the column, the marker prefix fills the column.
 
 ** Outline-path specification
+:PROPERTIES:
+:CUSTOM_ID: outline-path-specification
+:END:
 
 Only these columns accept ~outline_path~:
 
@@ -229,37 +211,43 @@ The defaults are:
 - ~include_root~: ~false~
 - ~include_match~: ~true~
 
-The separator affects rendered text.
-
-It does not affect outline sorting.
+The separator affects rendered text. It does not affect outline sorting.
 
 ** Home abbreviation
+:PROPERTIES:
+:CUSTOM_ID: home-abbreviation
+:END:
 
-~"abbreviate_home": true~ on a ~file-path~ or ~file-dir~ column displays a path under the current user's home directory (~HOME~) with =~/=, for example =~/notes/recipes/= instead of ~/home/user/notes/recipes/~.
-
-The default is ~false~.
+~"abbreviate_home": true~ on a ~file-path~ or ~file-dir~ column displays a path under the current user's home directory (~HOME~) with =~/=, for example =~/notes/recipes/= instead of ~/home/user/notes/recipes/~. The default is ~false~.
 
 Only whole path components match, so ~/home/user2/a.org~ is not abbreviated for the home ~/home/user~. Paths outside the home directory, and all paths when ~HOME~ is unset, empty or ~/~, stay unchanged.
 
 The abbreviation affects only ~search_text~ and ~display_text~ of the cell and the width computed from them. Sorting, action records and the ~files~ table keep the full absolute paths.
 
 ** Extension stripping
+:PROPERTIES:
+:CUSTOM_ID: extension-stripping
+:END:
 
-~"strip_extension": true~ on a ~file-name~ column displays the name without its last extension, like Emacs ~file-name-sans-extension~: ~notes.org~ shows as ~notes~ and ~archive.tar.gz~ as ~archive.tar~. A name whose only dot is its first character, such as ~.emacs~, stays whole.
-
-The default is ~false~.
+~"strip_extension": true~ on a ~file-name~ column displays the name without its last extension, like Emacs ~file-name-sans-extension~: ~notes.org~ shows as ~notes~ and ~archive.tar.gz~ as ~archive.tar~. A name whose only dot is its first character, such as ~.emacs~, stays whole. The default is ~false~.
 
 Like home abbreviation, it affects only ~search_text~ and ~display_text~ of the cell and the width computed from them. Sorting, action records and the ~files~ table keep the full file name.
 
 ** Path depth
+:PROPERTIES:
+:CUSTOM_ID: path-depth
+:END:
 
 ~"depth": N~ on a ~file-path~ or ~file-dir~ column shows only the first ~N~ directory components of the path. ~N~ is an integer of at least ~1~.
 
-Components count after a leading =~/= (see home abbreviation) or after the root ~/~. With ~"abbreviate_home": true~ and ~"depth": 2~, =~/memento/path/sub/deeper/= shows as =~/memento/path/=, and the file path =~/memento/path/sub/deeper/a.org= shows as =~/memento/path/…/a.org=. A ~file-path~ keeps its file name behind a ~…~ component; a ~file-dir~ keeps its trailing ~/~. A path with at most ~N~ directory components is shown unchanged.
+Components count after a leading =~/= (see [[#home-abbreviation][Home abbreviation]]) or after the root ~/~. With ~"abbreviate_home": true~ and ~"depth": 2~, =~/memento/path/sub/deeper/= shows as =~/memento/path/=, and the file path =~/memento/path/sub/deeper/a.org= shows as =~/memento/path/…/a.org=. A ~file-path~ keeps its file name behind a ~…~ component; a ~file-dir~ keeps its trailing ~/~. A path with at most ~N~ directory components is shown unchanged.
 
 Unlike home abbreviation, ~depth~ is a display transformation like truncation: it changes only ~display_text~ and the width computed from it. ~search_text~ keeps the complete path, so a client still matches the hidden components. Sorting, action records and the ~files~ table keep the full path.
 
 ** Sort specification
+:PROPERTIES:
+:CUSTOM_ID: sort-specification
+:END:
 
 A sort rule uses this shape:
 
@@ -267,17 +255,16 @@ A sort rule uses this shape:
 {"column":"title","direction":"asc"}
 #+end_src
 
-~direction~ defaults to ~asc~.
+~direction~ defaults to ~asc~. The supported directions are ~asc~ and ~desc~.
 
-The supported directions are ~asc~ and ~desc~.
+Sort-only columns do not need to appear in ~columns~. If a sort column also appears in ~columns~, sorting uses the first matching displayed column options. A hidden outline sort uses the default outline-path options.
 
-Sort-only columns do not need to appear in ~columns~.
-
-If a sort column also appears in ~columns~, sorting uses the first matching displayed column options.
-
-A hidden outline sort uses the default outline-path options.
+See [[#sorting][Sorting]] for the ordering rules.
 
 ** Row-source specification
+:PROPERTIES:
+:CUSTOM_ID: row-source-specification
+:END:
 
 A row source uses this shape:
 
@@ -291,57 +278,53 @@ The supported row-source kinds are:
 - ~effective-properties~
 - ~keywords~
 
-Only heading and file queries support row sources.
+Only heading and file queries support row sources. One presentation can use at most one row source. A singular row column requires its matching row source in both displayed and sort-only columns.
 
-One presentation can use at most one row source.
-
-A singular row column requires its matching row source in both displayed and sort-only columns.
+See [[#row-expansion][Row expansion]] for the rows each kind creates.
 
 * Supported columns
+:PROPERTIES:
+:CUSTOM_ID: supported-columns
+:END:
 
-The current query presentation interface supports the columns below.
+The current query presentation interface supports the columns below. The inferred include column shows data that Rust adds to the query automatically.
 
-The inferred include column shows data that Rust adds to the query automatically.
+| Column                | Query targets                             | Inferred include       | Semantic role    | Required row source    |
+|-----------------------+-------------------------------------------+------------------------+------------------+------------------------|
+| ~title~               | headings                                  | none                   | ~title~          | none                   |
+| ~todo-keyword~        | headings                                  | none                   | ~todo~ or ~done~ | none                   |
+| ~todo-type~           | headings                                  | none                   | none             | none                   |
+| ~priority~            | headings                                  | none                   | ~priority~       | none                   |
+| ~outline-path~        | headings                                  | ~path~                 | ~heading~        | none                   |
+| ~tags~                | headings, files                           | none                   | ~tag~            | none                   |
+| ~scheduled-raw~       | headings                                  | none                   | ~date~           | none                   |
+| ~deadline-raw~        | headings                                  | none                   | ~date~           | none                   |
+| ~closed-raw~          | headings                                  | none                   | ~date~           | none                   |
+| ~file-title~          | headings, files                           | ~path~ for headings    | ~title~          | none                   |
+| ~file-name~           | headings, files, links, fs-files, fs-dirs | none                   | ~file-name~      | none                   |
+| ~file-path~           | headings, files, links, fs-files, fs-dirs | none                   | ~file-path~      | none                   |
+| ~file-dir~            | headings, files, links, fs-files, fs-dirs | none                   | ~file-path~      | none                   |
+| ~line-number~         | headings, files, links                    | none                   | none             | none                   |
+| ~link-type~           | links                                     | none                   | none             | none                   |
+| ~link-target~         | links                                     | none                   | none             | none                   |
+| ~link-description~    | links                                     | none                   | none             | none                   |
+| ~resolution-status~   | links                                     | none                   | none             | none                   |
+| ~source-outline-path~ | links                                     | ~path~                 | ~heading~        | none                   |
+| ~target-outline-path~ | links                                     | ~target~               | ~heading~        | none                   |
+| ~tag~                 | headings, files                           | none                   | ~tag~            | ~tags~                 |
+| ~property-name~       | headings, files                           | ~effective_properties~ | ~property-name~  | ~effective-properties~ |
+| ~property-value~      | headings, files                           | ~effective_properties~ | ~property-value~ | ~effective-properties~ |
+| ~keyword-name~        | headings, files                           | ~keywords~             | ~keyword-name~   | ~keywords~             |
+| ~keyword-value~       | headings, files                           | ~keywords~             | ~keyword-value~  | ~keywords~             |
 
-| Column | Query targets | Inferred include | Semantic role | Required row source |
-|--------+---------------+------------------+---------------+---------------------|
-| ~title~ | headings | none | ~title~ | none |
-| ~todo-keyword~ | headings | none | ~todo~ or ~done~ | none |
-| ~todo-type~ | headings | none | none | none |
-| ~priority~ | headings | none | ~priority~ | none |
-| ~outline-path~ | headings | ~path~ | ~heading~ | none |
-| ~tags~ | headings, files | none | ~tag~ | none |
-| ~scheduled-raw~ | headings | none | ~date~ | none |
-| ~deadline-raw~ | headings | none | ~date~ | none |
-| ~closed-raw~ | headings | none | ~date~ | none |
-| ~file-title~ | headings, files | ~path~ for headings | ~title~ | none |
-| ~file-name~ | headings, files, links, fs-files, fs-dirs | none | ~file-name~ | none |
-| ~file-path~ | headings, files, links, fs-files, fs-dirs | none | ~file-path~ | none |
-| ~file-dir~ | headings, files, links, fs-files, fs-dirs | none | ~file-path~ | none |
-| ~line-number~ | headings, files, links | none | none | none |
-| ~link-type~ | links | none | none | none |
-| ~link-target~ | links | none | none | none |
-| ~link-description~ | links | none | none | none |
-| ~resolution-status~ | links | none | none | none |
-| ~source-outline-path~ | links | ~path~ | ~heading~ | none |
-| ~target-outline-path~ | links | ~target~ | ~heading~ | none |
-| ~tag~ | headings, files | none | ~tag~ | ~tags~ |
-| ~property-name~ | headings, files | ~effective_properties~ | ~property-name~ | ~effective-properties~ |
-| ~property-value~ | headings, files | ~effective_properties~ | ~property-value~ | ~effective-properties~ |
-| ~keyword-name~ | headings, files | ~keywords~ | ~keyword-name~ | ~keywords~ |
-| ~keyword-value~ | headings, files | ~keywords~ | ~keyword-value~ | ~keywords~ |
-
-The internal registry also contains search-specific entries such as ~rank~.
-
-~orgfdb search~ does not accept ~presentation-json~.
-
-Search-specific registry entries are not part of the current presentation CLI contract.
+The internal registry also contains search-specific entries such as ~rank~. ~orgfdb search~ does not accept ~presentation-json~. Search-specific registry entries are not part of the current presentation CLI contract.
 
 * Value extraction and include inference
+:PROPERTIES:
+:CUSTOM_ID: value-extraction-and-include-inference
+:END:
 
-Rust extracts presentation values from structured query results.
-
-It does not use arbitrary JSON field lookup as the public column API.
+Rust extracts presentation values from structured query results. It does not use arbitrary JSON field lookup as the public column API.
 
 The main value rules are:
 
@@ -357,35 +340,29 @@ The main value rules are:
 - ~link-description~ uses ~raw_description~.
 - outline columns use structured path or target data.
 
-A missing optional value becomes an empty presentation string.
+A missing optional value becomes an empty presentation string. A missing required include produces a presentation error.
 
-A missing required include produces a presentation error.
+Rust derives includes from displayed columns, sort columns, and the row source. It loads only these includes; explicit ~--include~ values are ignored and do not change the presentation response.
 
-Rust derives includes from displayed columns, sort columns, and the row source.
-
-It loads only these includes; explicit ~--include~ values are ignored.
-
-Explicit ~--include~ values do not change the presentation response.
-
-For example, a hidden ~outline-path~ sort adds ~path~ automatically.
-
-An ~effective-properties~ row source adds ~effective_properties~ automatically.
+For example, a hidden ~outline-path~ sort adds ~path~ automatically. An ~effective-properties~ row source adds ~effective_properties~ automatically.
 
 * Row expansion
+:PROPERTIES:
+:CUSTOM_ID: row-expansion
+:END:
 
-Without ~row_source~, each top-level query result creates one presentation row.
+Without ~row_source~, each top-level query result creates one presentation row. That row uses ~row_context = null~.
 
-That row uses ~row_context = null~.
+With ~row_source~, one top-level result can create zero or more presentation rows. All expanded rows keep the same ~result_index~ for their source result.
 
-With ~row_source~, one top-level result can create zero or more presentation rows.
-
-All expanded rows keep the same ~result_index~ for their source result.
+An empty row-source collection produces no rows for that result. The pipeline does not create Cartesian products between row sources. Normal displayed columns repeat for each expanded row.
 
 ** Tags
+:PROPERTIES:
+:CUSTOM_ID: tags
+:END:
 
-~row_source.kind = tags~ uses effective heading tags or file tags.
-
-Each tag creates one row with this logical context:
+~row_source.kind = tags~ uses effective heading tags or file tags. Each tag creates one row with this logical context:
 
 #+begin_example
 kind = tag
@@ -393,10 +370,11 @@ value = project
 #+end_example
 
 ** Effective properties
+:PROPERTIES:
+:CUSTOM_ID: effective-properties
+:END:
 
-~row_source.kind = effective-properties~ uses the effective property list.
-
-Each property creates one row with this logical context:
+~row_source.kind = effective-properties~ uses the effective property list. Each property creates one row with this logical context:
 
 #+begin_example
 kind = effective-property
@@ -407,10 +385,11 @@ value = Daniel
 A property without a value uses an empty string.
 
 ** Keywords
+:PROPERTIES:
+:CUSTOM_ID: keywords
+:END:
 
-~row_source.kind = keywords~ uses the keyword list.
-
-Each keyword creates one row with this logical context:
+~row_source.kind = keywords~ uses the keyword list. Each keyword creates one row with this logical context:
 
 #+begin_example
 kind = keyword
@@ -418,35 +397,25 @@ name = TITLE
 value = Notes
 #+end_example
 
-Keyword expansion preserves source order and duplicate keyword entries.
-
-A keyword without a value uses an empty string.
-
-An empty row-source collection produces no rows for that result.
-
-The pipeline does not create Cartesian products between row sources.
-
-Normal displayed columns repeat for each expanded row.
+Keyword expansion preserves source order and duplicate keyword entries. A keyword without a value uses an empty string.
 
 * Result representation
+:PROPERTIES:
+:CUSTOM_ID: result-representation
+:END:
 
-The ~results~ array stores one slim action record for each top-level query result.
+The ~results~ array stores one slim action record for each top-level query result. The records carry what a client needs to act on the selected candidate. They do not repeat the normal query result objects. See [[#action-records][Action records]] for the format.
 
-The records carry what a client needs to act on the selected candidate. They do not repeat the normal query result objects.
-
-Presentation sorting does not reorder the ~results~ array.
-
-A presentation row refers to one top-level result through ~result_index~.
-
-Several rows can refer to the same result after row expansion.
+Presentation sorting does not reorder the ~results~ array. A presentation row refers to one top-level result through ~result_index~. Several rows can refer to the same result after row expansion.
 
 With ~--output outline~, nested ~children~ do not get records. Only top-level results do, and nested children do not create separate presentation rows.
 
 * Sorting
+:PROPERTIES:
+:CUSTOM_ID: sorting
+:END:
 
-Rust extracts all sort keys before it sorts rows.
-
-Sort rules run in their declared order.
+Rust extracts all sort keys before it sorts rows. Sort rules run in their declared order.
 
 The logical value types keep useful ordering information:
 
@@ -457,43 +426,29 @@ The logical value types keep useful ordering information:
 
 The rendered outline separator does not affect outline ordering.
 
-Missing values sort after present values in both directions.
+Missing values sort after present values in both directions. Rows with equal sort keys keep their incoming row order.
 
-Rows with equal sort keys keep their incoming row order.
-
-Sorting changes only the ~rows~ array.
-
-The ~results~ array keeps its original order and identity.
+Sorting changes only the ~rows~ array. The ~results~ array keeps its original order and identity.
 
 * Widths, truncation, and padding
+:PROPERTIES:
+:CUSTOM_ID: widths-truncation-and-padding
+:END:
 
 Layout runs after row expansion and sorting.
 
-Rust first extracts every displayed value as complete ~search_text~.
+Rust first extracts every displayed value as complete ~search_text~. It calculates one shared width for each displayed column across all rows. Rust truncates values that exceed that shared width. It then adds spaces on the right until each visible cell reaches the shared width.
 
-It calculates one shared width for each displayed column across all rows.
+Right truncation keeps the start of the value. Left truncation keeps the end of the value. Middle truncation keeps both ends. If middle truncation has one extra content character, the start receives it.
 
-Rust truncates values that exceed that shared width.
+Width calculation and truncation count Unicode scalar values. The behavior stays independent of terminal-specific width tables.
 
-It then adds spaces on the right until each visible cell reaches the shared width.
-
-Right truncation keeps the start of the value.
-
-Left truncation keeps the end of the value.
-
-Middle truncation keeps both ends.
-
-If middle truncation has one extra content character, the start receives it.
-
-Width calculation and truncation count Unicode scalar values.
-
-The behavior stays independent of terminal-specific width tables.
-
-~search_text~ always keeps the complete logical value.
-
-~display_text~ contains the final truncated and padded value.
+~search_text~ always keeps the complete logical value. ~display_text~ contains the final truncated and padded value.
 
 * Semantic roles
+:PROPERTIES:
+:CUSTOM_ID: semantic-roles
+:END:
 
 Rust assigns semantic roles without client styling information.
 
@@ -513,21 +468,16 @@ The current roles are:
 - ~property-name~
 - ~property-value~
 
-~todo-keyword~ uses ~todo~ when ~todo_type = open~.
-
-It uses ~done~ when ~todo_type = closed~.
-
-A missing or unknown TODO type gives that cell no semantic role.
+~todo-keyword~ uses ~todo~ when ~todo_type = open~. It uses ~done~ when ~todo_type = closed~. A missing or unknown TODO type gives that cell no semantic role.
 
 The complete rendered outline value uses the ~heading~ role.
 
-A cell has one optional role.
-
-The wire format does not contain role ranges or heading-level roles.
-
-It also does not contain Emacs face names, colors, or font sizes.
+A cell has one optional role. The wire format does not contain role ranges or heading-level roles. It also does not contain Emacs face names, colors, or font sizes.
 
 * Presentation JSON version 3
+:PROPERTIES:
+:CUSTOM_ID: presentation-json-version-3
+:END:
 
 The current wire format uses ~presentation_version = 3~.
 
@@ -545,13 +495,14 @@ schemas
 rows
 #+end_example
 
-~database_id~ and ~generation~ identify the database snapshot used for the response.
-
-The one-shot query reads index state and query data inside one database read transaction.
+~database_id~ and ~generation~ identify the database snapshot used for the response. The one-shot query reads index state and query data inside one database read transaction.
 
 A cached view stores the complete production ~presentation-json~ payload for its rebuild target. ~view read~ emits the same shape as the one-shot path.
 
 ** Example payload
+:PROPERTIES:
+:CUSTOM_ID: example-payload
+:END:
 
 Response for ~orgfdb query --format presentation-json --presentation-spec-json '{"columns":[{"name":"title"}]}' '(headings (id 12 13))'~ in a database with one file:
 
@@ -588,41 +539,47 @@ A link result adds its target fields:
 Record 21 is a link in ~projects.org~ at line 6 that resolves to ~notes.org~ line 1 (a file target, so no byte offset). Record 22 has no resolved target.
 
 ** Files table
+:PROPERTIES:
+:CUSTOM_ID: files-table
+:END:
 
 ~files~ is an array of absolute paths. For filesystem queries it can contain directory paths. Each distinct path appears once, in order of first use by a result record. A record refers to a path by its index.
 
 ** Action records
+:PROPERTIES:
+:CUSTOM_ID: action-records
+:END:
 
 Each element of ~results~ is a positional array. The position ~i~ of the array in ~results~ is the ~result_index~ that rows use.
 
 Position 0 is ~kind~, an index into ~schemas.result_kinds~. The kinds are:
 
-| Index | Kind | Result |
-|-------+------+--------|
-| 0 | ~root~ | a synthetic file root returned by a ~headings~ query |
-| 1 | ~heading~ | a real heading |
-| 2 | ~file~ | a file returned by a ~files~ query |
-| 3 | ~link~ | a stored link |
+| Index | Kind      | Result                                               |
+|-------+-----------+------------------------------------------------------|
+|     0 | ~root~    | a synthetic file root returned by a ~headings~ query |
+|     1 | ~heading~ | a real heading                                       |
+|     2 | ~file~    | a file returned by a ~files~ query                   |
+|     3 | ~link~    | a stored link                                        |
 
 Records of kind ~root~, ~heading~, and ~file~ have five positions:
 
-| Position | Field | Meaning |
-|----------+-------+---------|
-| 0 | ~kind~ | index into ~schemas.result_kinds~ |
-| 1 | ~id~ | the ~id~ of the normal query result: heading id, file id (also for ~root~), or link id |
-| 2 | ~file~ | index into ~files~ |
-| 3 | ~line~ | line number, or ~null~ |
-| 4 | ~byte_start~ | byte offset of the heading, or ~null~ |
+| Position | Field        | Meaning                                                                                |
+|----------+--------------+----------------------------------------------------------------------------------------|
+|        0 | ~kind~       | index into ~schemas.result_kinds~                                                      |
+|        1 | ~id~         | the ~id~ of the normal query result: heading id, file id (also for ~root~), or link id |
+|        2 | ~file~       | index into ~files~                                                                     |
+|        3 | ~line~       | line number, or ~null~                                                                 |
+|        4 | ~byte_start~ | byte offset of the heading, or ~null~                                                  |
 
 The ~line~ and ~byte_start~ values equal ~location.line~ and ~location.byte_start~ of the normal query result. A ~root~ or ~file~ record has no ~byte_start~, so position 4 is ~null~.
 
 A ~link~ record has eight positions. The first five describe the link itself: ~file~, ~line~, and ~byte_start~ are the location of the link in its source file. The remaining three describe the resolved target:
 
-| Position | Field | Meaning |
-|----------+-------+---------|
-| 5 | ~target_file~ | index into ~files~, or ~null~ |
-| 6 | ~target_line~ | line of the target heading, or of the file root for a file target |
-| 7 | ~target_byte_start~ | byte offset of the target heading, or ~null~ for a file target |
+| Position | Field               | Meaning                                                           |
+|----------+---------------------+-------------------------------------------------------------------|
+|        5 | ~target_file~       | index into ~files~, or ~null~                                     |
+|        6 | ~target_line~       | line of the target heading, or of the file root for a file target |
+|        7 | ~target_byte_start~ | byte offset of the target heading, or ~null~ for a file target    |
 
 All three target positions are ~null~ when the link has no resolved target in the index. A target is resolved when its ~resolution_status~ is ~resolved~. The target is the heading or file the link resolved to when the index was built.
 
@@ -631,6 +588,9 @@ Filesystem query responses advertise two additional kinds in ~schemas.result_kin
 ~schemas.result_shapes~ names the positions per kind. Clients can use the canonical path from a filesystem action record to open the entry or to look it up in a normal JSON query.
 
 ** Loading more data by id
+:PROPERTIES:
+:CUSTOM_ID: loading-more-data-by-id
+:END:
 
 A record holds only what is needed to open, jump to, or follow a result. A client that needs more, such as a heading title for an inserted link, the outline path, or the rest of a link, loads it by id after the user selected a candidate.
 
@@ -648,6 +608,9 @@ Use ~(links (id N))~ for ~link~ records and ~(files (id N))~ for ~file~ and ~roo
 Database ids are only valid for one generation. If the index changed after the response, the command fails with exit code ~1~ and the error kind ~stale-index~ and returns no results. The client then reads a fresh presentation response.
 
 ** Wire schemas
+:PROPERTIES:
+:CUSTOM_ID: wire-schemas
+:END:
 
 The response emits positional schemas with each payload:
 
@@ -691,11 +654,12 @@ The response emits positional schemas with each payload:
 }
 #+end_src
 
-Clients must read ~presentation_version~ before they decode positional records and rows.
-
-Clients can use the emitted ~schemas~ object instead of duplicating field names.
+Clients must read ~presentation_version~ before they decode positional records and rows. Clients can use the emitted ~schemas~ object instead of duplicating field names.
 
 ** Row representation
+:PROPERTIES:
+:CUSTOM_ID: row-representation
+:END:
 
 Each row is a three-value array:
 
@@ -703,13 +667,7 @@ Each row is a three-value array:
 [0, null, [["Task", null, 1]]]
 #+end_src
 
-The positions follow ~schemas.row_fields~.
-
-Position 0 is ~result_index~.
-
-Position 1 is ~row_context~.
-
-Position 2 is the cell array.
+The positions follow ~schemas.row_fields~. Position 0 is ~result_index~. Position 1 is ~row_context~. Position 2 is the cell array.
 
 Normal rows use ~null~ for ~row_context~.
 
@@ -732,6 +690,9 @@ A keyword row uses:
 #+end_src
 
 ** Cell representation
+:PROPERTIES:
+:CUSTOM_ID: cell-representation
+:END:
 
 Each cell is a three-value array:
 
@@ -739,45 +700,145 @@ Each cell is a three-value array:
 ["Task", null, 1]
 #+end_src
 
-Position 0 is complete ~search_text~.
+Position 0 is complete ~search_text~. Position 1 is ~display_text~. Position 2 is the semantic role.
 
-Position 1 is ~display_text~.
+If ~display_text~ equals ~search_text~, position 1 is ~null~. That ~null~ value means exactly ~display_text == search_text~. The cell keeps all three positions, so later fields never shift.
 
-Position 2 is the semantic role.
+The role is either ~null~ or an index into ~schemas.role_values~. The current version 3 role indexes are:
 
-If ~display_text~ equals ~search_text~, position 1 is ~null~.
+| Index | Role             |
+|-------+------------------|
+|     0 | ~heading~        |
+|     1 | ~title~          |
+|     2 | ~todo~           |
+|     3 | ~done~           |
+|     4 | ~priority~       |
+|     5 | ~tag~            |
+|     6 | ~date~           |
+|     7 | ~file-name~      |
+|     8 | ~file-path~      |
+|     9 | ~keyword-name~   |
+|    10 | ~keyword-value~  |
+|    11 | ~property-name~  |
+|    12 | ~property-value~ |
 
-That ~null~ value means exactly ~display_text == search_text~.
+The version 3 positional field meanings and current role indexes are stable within version 3. An incompatible positional change requires a new ~presentation_version~. Compatible top-level metadata can be added without changing existing positional meanings.
 
-The cell keeps all three positions, so later fields never shift.
+* Public CLI paths
+:PROPERTIES:
+:CUSTOM_ID: public-cli-paths
+:END:
 
-The role is either ~null~ or an index into ~schemas.role_values~.
+** One-shot presentation query
+:PROPERTIES:
+:CUSTOM_ID: one-shot-presentation-query
+:END:
 
-The current version 3 role indexes are:
+Use ~presentation-json~ when a client needs prepared presentation rows without a registered view.
 
-| Index | Role |
-|-------+------|
-| 0 | ~heading~ |
-| 1 | ~title~ |
-| 2 | ~todo~ |
-| 3 | ~done~ |
-| 4 | ~priority~ |
-| 5 | ~tag~ |
-| 6 | ~date~ |
-| 7 | ~file-name~ |
-| 8 | ~file-path~ |
-| 9 | ~keyword-name~ |
-| 10 | ~keyword-value~ |
-| 11 | ~property-name~ |
-| 12 | ~property-value~ |
+#+begin_src sh
+orgfdb query \
+  --format presentation-json \
+  --presentation-spec-json '{"columns":[{"name":"title"}]}' \
+  '(headings)'
+#+end_src
 
-The version 3 positional field meanings and current role indexes are stable within version 3.
+Only ~orgfdb query~ accepts ~--format presentation-json~. ~--presentation-spec-json~ is required with this format. The CLI rejects ~--presentation-spec-json~ with normal ~--format json~ output.
 
-An incompatible positional change requires a new ~presentation_version~.
+~--output~, ~--restrict-files-json~, ~--config~, ~--expect-database-id~, and ~--expect-generation~ keep their normal query meanings.
 
-Compatible top-level metadata can be added without changing existing positional meanings.
+Org targets accept ~--include~, which adds no data to the slim action records. Presentation infers the includes it needs for columns, sort rules, and the row source. Filesystem targets use flat output with no includes.
 
-* Production pipeline
+The query runs once and returns one complete ~presentation-json~ response. The response uses compact JSON and ends with one newline.
+
+** Registered presentation views
+:PROPERTIES:
+:CUSTOM_ID: registered-presentation-views
+:END:
+
+Use registered views for expensive views that a long-running client reads repeatedly.
+
+The watcher owns the view registry and materialized presentation cache. Start the watcher before view commands:
+
+#+begin_src sh
+orgfdb watch --config ./org-files-db.toml
+#+end_src
+
+Register one view definition:
+
+#+begin_src sh
+orgfdb view register \
+  --config ./org-files-db.toml \
+  --output flat \
+  --include path \
+  --presentation-spec-json '{"columns":[{"name":"title"},{"name":"file-path"}]}' \
+  agenda \
+  '(headings (not (done)))'
+#+end_src
+
+Read the current materialized payload:
+
+#+begin_src sh
+orgfdb view read \
+  --config ./org-files-db.toml \
+  agenda
+#+end_src
+
+~view read~ returns the same ~presentation-json~ payload shape as the one-shot path.
+
+The registry exists only for the active watcher session. A client must register its views again after a new watcher session starts.
+
+The public client boundary is the ~orgfdb view~ CLI. Clients must not depend on cache file paths or the private control protocol.
+
+Read [[../cli.org][CLI Reference]] for ~view register~, ~view show~, ~view read~, and ~view remove~ behavior. See [[#cache-decision][Cache decision]] for how the watcher rebuilds views.
+
+* Stable Emacs integration boundary
+:PROPERTIES:
+:CUSTOM_ID: stable-emacs-integration-boundary
+:END:
+
+The Emacs client registers its predefined structural views through ~orgfdb view register~. It reads candidates through ~orgfdb view read~.
+
+It uses each row's ~result_index~ to reach the action record of the original result. It loads anything beyond that record on demand, by id, after the user selected a candidate (see [[#loading-more-data-by-id][Loading more data by id]]).
+
+It uses ~search_text~ for matching and ~display_text~ for visible candidate text. It maps semantic roles to Emacs faces.
+
+Emacs does not recalculate sorting, widths, truncation, padding, or outline paths. Emacs also does not read or write presentation cache files directly.
+
+The client can use the one-shot presentation query for views that do not need materialization.
+
+* Compatibility boundary
+:PROPERTIES:
+:CUSTOM_ID: compatibility-boundary
+:END:
+
+The existing structural-query JSON interface remains unchanged:
+
+#+begin_src sh
+orgfdb query --format json ...
+#+end_src
+
+For example:
+
+#+begin_src sh
+orgfdb query --format json '(headings)'
+#+end_src
+
+~presentation-json~ is a separate opt-in representation. It does not replace the normal query JSON contract.
+
+Read [[./query-json.org][Query JSON Contract]] for the stable normal query response.
+
+* Design notes
+:PROPERTIES:
+:CUSTOM_ID: design-notes
+:END:
+
+This section records how production builds presentation output and why. Clients do not depend on it.
+
+** Production pipeline
+:PROPERTIES:
+:CUSTOM_ID: production-pipeline
+:END:
 
 The one-shot presentation path performs these stages:
 
@@ -795,73 +856,47 @@ structural query
 
 Semantic roles come from the same registered value extraction as displayed cell values.
 
-The query executes once for one presentation response.
+The query executes once for one presentation response. The presentation path does not run one follow-up query for each row.
 
-The presentation path does not run one follow-up query for each row.
-
-* Parallel execution decision
+** Parallel execution decision
+:PROPERTIES:
+:CUSTOM_ID: parallel-execution-decision
+:END:
 
 Production uses selective Rayon parallelism for large presentation work.
 
-Parallel sorting starts at 150,000 presentation rows.
+- Parallel sorting starts at 150,000 presentation rows.
+- Parallel layout applies only when one result creates one row.
+- Normal layout starts parallel work at 200,000 cells.
+- A layout with at least 8 columns starts parallel work at 100,000 cells.
+- Expanded-row layout stays sequential.
+- SQLite query execution stays sequential.
+- Row expansion and width resolution stay sequential.
+- JSON serialization stays sequential.
 
-Parallel layout applies only when one result creates one row.
+These thresholds come from completed paired benchmarks. The rejected forced-parallel A/B implementation is not part of production code.
 
-Normal layout starts parallel work at 200,000 cells.
+** Cache decision
+:PROPERTIES:
+:CUSTOM_ID: cache-decision
+:END:
 
-A layout with at least 8 columns starts parallel work at 100,000 cells.
+Production uses an eager materialized cache for registered presentation views. The watcher owns the registry, rebuild coordination, and cache session.
 
-Expanded-row layout stays sequential.
+A new or changed registration queues a complete rebuild. A committed database generation change refreshes the registered views. A relative-date view also refreshes when its effective query date changes. The registered query timezone defines that effective date.
 
-SQLite query execution stays sequential.
+~view read~ never starts a rebuild. It waits for the current target while that target is queued or its rebuild is active. It returns an error when the current rebuild fails. It never returns the previous stale payload as the current view.
 
-Row expansion and width resolution stay sequential.
+Rebuilds run in separate ~orgfdb~ worker processes. The coordinator uses at most three workers and never exceeds available CPU parallelism. A newer generation or view revision replaces obsolete rebuild work. A worker validates the database target before and after presentation work.
 
-JSON serialization stays sequential.
-
-These thresholds come from completed paired benchmarks.
-
-The rejected forced-parallel A/B implementation is not part of production code.
-
-* Cache decision
-
-Production uses an eager materialized cache for registered presentation views.
-
-The watcher owns the registry, rebuild coordination, and cache session.
-
-A new or changed registration queues a complete rebuild.
-
-A committed database generation change refreshes the registered views.
-
-A relative-date view also refreshes when its effective query date changes.
-
-The registered query timezone defines that effective date.
-
-~view read~ never starts a rebuild.
-
-It waits for the current target while that target is queued or its rebuild is active.
-
-It returns an error when the current rebuild fails.
-
-It never returns the previous stale payload as the current view.
-
-Rebuilds run in separate ~orgfdb~ worker processes.
-
-The coordinator uses at most three workers and never exceeds available CPU parallelism.
-
-A newer generation or view revision replaces obsolete rebuild work.
-
-A worker validates the database target before and after presentation work.
-
-The cache stores one current payload for each registered view in the watcher session.
-
-The cache is disposable session data, not a persistent client contract.
-
-A clean watcher shutdown removes the current session cache and registry state.
+The cache stores one current payload for each registered view in the watcher session. The cache is disposable session data, not a persistent client contract. A clean watcher shutdown removes the current session cache and registry state.
 
 Read [[../architecture.org][Architecture]] for storage and rebuild-coordination details.
 
-* Performance observations
+** Performance observations
+:PROPERTIES:
+:CUSTOM_ID: performance-observations
+:END:
 
 Historical benchmark evidence selected the current production strategies.
 
@@ -871,19 +906,16 @@ Selective parallel presentation work reduced complete presentation time by 8.6 %
 
 Version 3 (#116) replaced the full result objects by action records. On a generated corpus of 50,100 headings (100 files with tags, planning lines and links) and the columns ~title~, ~tags~, ~file-name~, and ~outline-path~, the response dropped from 89.5 MB to 28.8 MB (the ~results~ part from 61.8 MB to 1.1 MB). Emacs 29.3 ~json-parse-buffer~ with ~:array-type 'array~ and GC disabled dropped from about 3.5 s to about 0.63 s. The one-shot CLI call (release build) dropped from about 1.37 s to about 1.0 s.
 
-The cache study reduced measured repeated-view CLI latency by 92.6 % to 94.8 % for four large workloads.
+The cache study reduced measured repeated-view CLI latency by 92.6 % to 94.8 % for four large workloads. It also showed excessive memory use with many unbounded worker processes. That result led to bounded concurrent rebuild workers.
 
-The cache study also showed excessive memory use with many unbounded worker processes.
-
-That result led to bounded concurrent rebuild workers.
-
-These measurements explain architecture decisions.
-
-They are not cross-machine performance guarantees.
+These measurements explain architecture decisions. They are not cross-machine performance guarantees.
 
 Read [[../presentation-performance.org][Presentation Performance Benchmarks]] for workload details and historical measurements.
 
-* Historical alternatives
+** Historical alternatives
+:PROPERTIES:
+:CUSTOM_ID: historical-alternatives
+:END:
 
 Earlier work considered or measured several alternatives:
 
@@ -895,6 +927,4 @@ Earlier work considered or measured several alternatives:
 
 These alternatives are not current architecture.
 
-The performance document keeps the measurements that explain why production uses the current strategies.
-
-Executable benchmark code does not preserve rejected paths only for historical reproduction.
+The performance document keeps the measurements that explain why production uses the current strategies. Executable benchmark code does not preserve rejected paths only for historical reproduction.
