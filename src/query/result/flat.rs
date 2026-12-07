@@ -235,9 +235,6 @@ impl FlatMetadataContext {
         row: HeadingQueryRow,
         includes: &[QueryInclude],
     ) -> Result<HeadingResultNode, QueryShapeError> {
-        let all_tags = serde_json::from_str(&row.all_tags_json)
-            .map_err(|source| QueryShapeError::invalid_json("all_tags_json", row.id, source))?;
-
         let node_path = includes
             .contains(&QueryInclude::Path)
             .then(|| self.heading_paths.remove(&row.id).unwrap_or_default());
@@ -276,7 +273,7 @@ impl FlatMetadataContext {
             closed_ts: row.closed_ts,
             archivedp: row.archivedp,
             footnote_section_p: row.footnote_section_p,
-            all_tags,
+            all_tags: row.all_tags,
             location: Location {
                 file_path: row.file_path,
                 line: row.line_number,
@@ -294,10 +291,7 @@ impl FlatMetadataContext {
         Ok(node)
     }
 
-    pub(in crate::query::result) fn shape_link_row(
-        &mut self,
-        row: &LinkQueryRow,
-    ) -> LinkResultNode {
+    pub(in crate::query::result) fn shape_link_row(&self, row: LinkQueryRow) -> LinkResultNode {
         LinkResultNode {
             kind: QueryResultKind::Link,
             matched: true,
@@ -305,23 +299,23 @@ impl FlatMetadataContext {
             file_id: row.file_id,
             heading_id: row.heading_id,
             heading_level: row.heading_level,
-            source_context: row.source_context.clone(),
-            format: row.format.clone(),
-            link_type: row.link_type.clone(),
-            raw: row.raw.clone(),
-            raw_target: row.raw_target.clone(),
-            raw_description: row.raw_description.clone(),
-            link_path: row.path.clone(),
-            search_option: row.search_option.clone(),
-            path_absolute: row.path_absolute.clone(),
+            source_context: row.source_context,
+            format: row.format,
+            link_type: row.link_type,
+            raw: row.raw,
+            raw_target: row.raw_target,
+            raw_description: row.raw_description,
+            link_path: row.path,
+            search_option: row.search_option,
+            path_absolute: row.path_absolute,
             target_file_id: row.target_file_id,
             target_heading_id: row.target_heading_id,
-            target_custom_id: row.target_custom_id.clone(),
-            target_id: row.target_id.clone(),
-            resolution_status: row.resolution_status.clone(),
-            resolution_diagnostic: row.resolution_diagnostic.clone(),
+            target_custom_id: row.target_custom_id,
+            target_id: row.target_id,
+            resolution_status: row.resolution_status,
+            resolution_diagnostic: row.resolution_diagnostic,
             location: Location {
-                file_path: row.file_path.clone(),
+                file_path: row.file_path,
                 line: Some(row.line),
                 byte_start: Some(row.byte_start),
                 byte_end: Some(row.byte_end),

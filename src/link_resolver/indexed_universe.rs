@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -12,6 +12,8 @@ pub(crate) struct IndexedUniverse {
     explicit_inclusions: BTreeSet<PathBuf>,
     explicit_logical_paths: BTreeSet<PathBuf>,
     file_mappings: Vec<(PathBuf, PathBuf)>,
+    /// Deduplicates `file_mappings` in constant time; the Vec keeps first-match order.
+    file_mapping_set: HashSet<(PathBuf, PathBuf)>,
     root_scopes: Vec<IndexedRootScope>,
 }
 
@@ -21,6 +23,8 @@ struct IndexedRootScope {
     recursive: bool,
     local_exclusions: ExclusionMatcher,
     directory_mappings: Vec<(PathBuf, PathBuf)>,
+    /// Deduplicates `directory_mappings` in constant time.
+    directory_mapping_set: HashSet<(PathBuf, PathBuf)>,
     filesystem_directory_mappings: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -32,6 +36,7 @@ impl Default for IndexedUniverse {
             explicit_inclusions: BTreeSet::new(),
             explicit_logical_paths: BTreeSet::new(),
             file_mappings: Vec::new(),
+            file_mapping_set: HashSet::new(),
             root_scopes: Vec::new(),
         }
     }
@@ -50,8 +55,10 @@ impl IndexedUniverse {
         local_exclusions: ExclusionMatcher,
     ) -> usize {
         let scope_id = self.root_scopes.len();
+        let root_mapping = (logical_root.clone(), canonical_root);
         self.root_scopes.push(IndexedRootScope {
-            directory_mappings: vec![(logical_root.clone(), canonical_root.clone())],
+            directory_mappings: vec![root_mapping.clone()],
+            directory_mapping_set: HashSet::from([root_mapping]),
             filesystem_directory_mappings: Vec::new(),
             logical_root,
             recursive,
@@ -67,14 +74,9 @@ impl IndexedUniverse {
         canonical_directory: PathBuf,
     ) {
         let scope = &mut self.root_scopes[scope_id];
-        if !scope
-            .directory_mappings
-            .iter()
-            .any(|mapping| mapping == &(logical_directory.clone(), canonical_directory.clone()))
-        {
-            scope
-                .directory_mappings
-                .push((logical_directory, canonical_directory));
+        let mapping = (logical_directory, canonical_directory);
+        if scope.directory_mapping_set.insert(mapping.clone()) {
+            scope.directory_mappings.push(mapping);
         }
     }
 
@@ -100,17 +102,16 @@ impl IndexedUniverse {
     }
 
     pub(crate) fn add_source_mapping(&mut self, logical_path: PathBuf, canonical_path: PathBuf) {
-        if !self
-            .file_mappings
-            .iter()
-            .any(|mapping| mapping == &(logical_path.clone(), canonical_path.clone()))
-        {
-            self.file_mappings.push((logical_path, canonical_path));
+        let mapping = (logical_path, canonical_path);
+        if self.file_mapping_set.insert(mapping.clone()) {
+            self.file_mappings.push(mapping);
         }
     }
 
     pub(crate) fn add_globally_excluded_path(&mut self, path: PathBuf) {
         self.file_mappings
+            .retain(|(_, mapped_path)| mapped_path != &path);
+        self.file_mapping_set
             .retain(|(_, mapped_path)| mapped_path != &path);
         self.globally_excluded_paths.insert(path);
     }

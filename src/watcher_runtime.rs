@@ -427,19 +427,21 @@ where
     ) -> Result<(usize, usize), WatcherRuntimeError<S::Error, ExecutionError>> {
         let mut source_messages = 0;
         let mut backend_failures = 0;
+        let mut inputs = Vec::new();
+        let mut source_error = None;
 
         while source_messages < MAX_SOURCE_MESSAGES_PER_CYCLE {
             let message = match self.source.try_recv_message() {
                 Ok(Some(message)) => message,
                 Ok(None) => break,
                 Err(source) => {
-                    self.state = WatcherRuntimeState::Terminated;
-                    return Err(WatcherRuntimeError::Source(source));
+                    source_error = Some(source);
+                    break;
                 }
             };
             source_messages += 1;
 
-            let input = match message {
+            inputs.push(match message {
                 NotifySourceMessage::Input(input) => self.prepare_input(input),
                 NotifySourceMessage::BackendFailure(failure) => {
                     backend_failures += 1;
@@ -447,12 +449,20 @@ where
                     self.recovery.record_backend_failure(failure);
                     input
                 }
-            };
+            });
+        }
 
-            self.controller.push_input(input, now).map_err(|source| {
+        // One push per drain keeps a burst linear: each push normalizes the
+        // inputs and merges them into the pending batch once.
+        if !inputs.is_empty() {
+            self.controller.push_inputs(inputs, now).map_err(|source| {
                 self.state = WatcherRuntimeState::Terminated;
                 WatcherRuntimeError::Controller(source)
             })?;
+        }
+        if let Some(source) = source_error {
+            self.state = WatcherRuntimeState::Terminated;
+            return Err(WatcherRuntimeError::Source(source));
         }
 
         Ok((source_messages, backend_failures))
@@ -505,7 +515,7 @@ where
             None
         };
 
-        match executor.execute(batch.clone()) {
+        match executor.execute(batch) {
             Ok(()) => {
                 if let Err(source) = self.controller.finish_execution_success() {
                     self.state = WatcherRuntimeState::Terminated;
@@ -535,10 +545,17 @@ where
                         delay,
                         cause,
                     });
-                    return Ok(WatcherExecutionStatus::Idle);
+                    // A batch applied before the failure was reported has
+                    // changed the index, so observers still need a refresh.
+                    return Ok(if E::applied_despite_failure(&source) {
+                        WatcherExecutionStatus::Executed
+                    } else {
+                        WatcherExecutionStatus::Idle
+                    });
                 }
                 self.state = WatcherRuntimeState::Terminated;
-                self.controller
+                let batch = self
+                    .controller
                     .finish_execution_failure(now)
                     .map_err(WatcherRuntimeError::Controller)?;
                 Err(WatcherRuntimeError::Execution {

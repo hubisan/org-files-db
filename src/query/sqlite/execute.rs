@@ -263,7 +263,7 @@ pub(in crate::query::sqlite) fn execute_heading_rows_query(
                 closed_ts: row.get(18)?,
                 archivedp: row.get::<_, i64>(19)? != 0,
                 footnote_section_p: row.get::<_, i64>(20)? != 0,
-                all_tags_json: "[]".to_string(),
+                all_tags: Vec::new(),
             })
         })
         .map_err(|source| QueryExecutionError::database(compiled.target, "query", source))?;
@@ -320,14 +320,7 @@ pub(in crate::query::sqlite) fn load_effective_tags_for_heading_rows(
     }
 
     for row in rows {
-        let mut positioned_tags = by_heading.remove(&row.id).unwrap_or_default();
-        positioned_tags.sort_by_key(|(position, _)| *position);
-        let tags = positioned_tags
-            .into_iter()
-            .map(|(_, tag)| tag)
-            .collect::<Vec<_>>();
-        row.all_tags_json = serde_json::to_string(&tags)
-            .expect("serializing effective tag strings to JSON cannot fail");
+        row.all_tags = tags_in_position_order(by_heading.remove(&row.id).unwrap_or_default());
     }
     Ok(())
 }

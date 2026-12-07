@@ -81,7 +81,7 @@ pub(in crate::query::result) struct StoredKeyword {
 
 pub(in crate::query::result) fn collect_matched_ids(
     rows: &QueryRows,
-) -> (BTreeSet<i64>, BTreeSet<i64>, Vec<LinkQueryRow>) {
+) -> (BTreeSet<i64>, BTreeSet<i64>) {
     match rows {
         QueryRows::Headings(rows) => {
             let mut file_ids = BTreeSet::new();
@@ -97,7 +97,7 @@ pub(in crate::query::result) fn collect_matched_ids(
                     }
                 }
             }
-            (file_ids, heading_ids, Vec::new())
+            (file_ids, heading_ids)
         }
         QueryRows::Filesystem(..) => unreachable!("filesystem results need no Org shaping"),
         QueryRows::Links(rows) => {
@@ -107,11 +107,11 @@ pub(in crate::query::result) fn collect_matched_ids(
                 file_ids.insert(row.file_id);
                 heading_ids.insert(row.heading_id);
             }
-            (file_ids, heading_ids, rows.clone())
+            (file_ids, heading_ids)
         }
         QueryRows::Files(rows) => {
             let file_ids = rows.iter().map(|row| row.id).collect::<BTreeSet<_>>();
-            (file_ids, BTreeSet::new(), Vec::new())
+            (file_ids, BTreeSet::new())
         }
     }
 }
@@ -204,52 +204,19 @@ pub(in crate::query::result) fn load_files(
     Ok(files)
 }
 
-pub(in crate::query::result) fn load_file_ids_for_headings(
-    connection: &Connection,
-    heading_ids: &[i64],
-) -> Result<BTreeSet<i64>, QueryShapeError> {
-    if heading_ids.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-
-    let chunk_size = id_chunk_capacity(connection, 0);
-    let mut file_ids = BTreeSet::new();
-    for chunk in heading_ids.chunks(chunk_size) {
-        let sql = format!(
-            "/* orgfdb:enrich-file-ids params={} */
-             SELECT file_id FROM headings WHERE id IN ({})",
-            chunk.len(),
-            placeholders(chunk.len())
-        );
-        let mut statement = connection.prepare(&sql).map_err(|source| {
-            QueryShapeError::database("load_file_ids_for_headings.prepare", source)
-        })?;
-        let rows = statement
-            .query_map(params_from_iter(chunk.iter()), |row| row.get(0))
-            .map_err(|source| {
-                QueryShapeError::database("load_file_ids_for_headings.query", source)
-            })?;
-
-        for row in rows {
-            file_ids.insert(row.map_err(|source| {
-                QueryShapeError::database("load_file_ids_for_headings.collect", source)
-            })?);
-        }
-    }
-    Ok(file_ids)
-}
-
 pub(in crate::query::result) fn load_headings_for_files(
     connection: &Connection,
     file_ids: &BTreeSet<i64>,
+    with_tags: bool,
 ) -> Result<HashMap<i64, StoredHeading>, QueryShapeError> {
-    load_headings(connection, "headings.file_id", file_ids)
+    load_headings(connection, "headings.file_id", file_ids, with_tags)
 }
 
 pub(in crate::query::result) fn load_headings(
     connection: &Connection,
     filter_column: &str,
     ids: &BTreeSet<i64>,
+    with_tags: bool,
 ) -> Result<HashMap<i64, StoredHeading>, QueryShapeError> {
     if ids.is_empty() {
         return Ok(HashMap::new());
@@ -328,18 +295,76 @@ pub(in crate::query::result) fn load_headings(
         for heading in rows {
             let (id, breadcrumbs_json, heading) = heading
                 .map_err(|source| QueryShapeError::database("load_headings.collect", source))?;
-            let breadcrumbs_json = breadcrumbs_json.ok_or_else(|| {
-                QueryShapeError::missing(format!(
-                    "missing outline_path row for stored heading id {id}"
-                ))
-            })?;
-            let _: Vec<String> = serde_json::from_str(&breadcrumbs_json)
-                .map_err(|source| QueryShapeError::invalid_json("breadcrumbs_json", id, source))?;
+            validate_outline_json(id, breadcrumbs_json)?;
             headings.insert(heading.id, heading);
         }
     }
-    load_effective_tags_for_stored_headings(connection, &mut headings)?;
+    if with_tags {
+        load_effective_tags_for_stored_headings(connection, &mut headings)?;
+    }
     Ok(headings)
+}
+
+fn stored_property_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredProperty> {
+    Ok(StoredProperty {
+        id: row.get(0)?,
+        heading_id: row.get(1)?,
+        fact: PropertyFact {
+            key: row.get(2)?,
+            value: row.get(3)?,
+            source: row.get(4)?,
+            append: row.get::<_, i64>(5)? != 0,
+            line_number: row.get(6)?,
+        },
+    })
+}
+
+fn stored_keyword_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredKeyword> {
+    Ok(StoredKeyword {
+        id: row.get(0)?,
+        heading_id: row.get(1)?,
+        fact: KeywordFact {
+            keyword: row.get(2)?,
+            value: row.get(3)?,
+            line_number: row.get(4)?,
+        },
+    })
+}
+
+fn effective_property_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, EffectivePropertyFact)> {
+    Ok((
+        row.get::<_, i64>(0)?,
+        EffectivePropertyFact {
+            key: row.get(1)?,
+            value: Some(row.get(2)?),
+        },
+    ))
+}
+
+fn sort_stored_properties(properties: &mut [StoredProperty]) {
+    properties.sort_by(|left, right| {
+        left.heading_id
+            .cmp(&right.heading_id)
+            .then_with(|| left.fact.line_number.cmp(&right.fact.line_number))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+fn sort_stored_keywords(keywords: &mut [StoredKeyword]) {
+    keywords.sort_by(|left, right| {
+        left.heading_id
+            .cmp(&right.heading_id)
+            .then_with(|| left.fact.line_number.cmp(&right.fact.line_number))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+fn sort_effective_properties(effective: &mut HashMap<i64, Vec<EffectivePropertyFact>>) {
+    for facts in effective.values_mut() {
+        facts.sort_by(|left, right| left.key.cmp(&right.key));
+    }
 }
 
 pub(in crate::query::result) fn load_properties_from_relation(
@@ -367,12 +392,7 @@ pub(in crate::query::result) fn load_properties_from_relation(
             &mut properties,
         )?;
     }
-    properties.sort_by(|left, right| {
-        left.heading_id
-            .cmp(&right.heading_id)
-            .then_with(|| left.fact.line_number.cmp(&right.fact.line_number))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_stored_properties(&mut properties);
     Ok(properties)
 }
 
@@ -387,7 +407,7 @@ pub(in crate::query::result) fn load_properties_from_compiled_relation(
         "/* orgfdb:enrich-properties params={} */
          WITH matched({columns}) AS ({})
          SELECT properties.id, properties.heading_id, properties.key, properties.value,
-                properties.source, properties.append, properties.line_number, properties.source
+                properties.source, properties.append, properties.line_number
          FROM matched
          INNER JOIN properties
            ON properties.heading_id = matched.{heading_id_column}",
@@ -398,19 +418,10 @@ pub(in crate::query::result) fn load_properties_from_compiled_relation(
         .prepare(&sql)
         .map_err(|source| QueryShapeError::database("load_properties_relation.prepare", source))?;
     let rows = statement
-        .query_map(params_from_iter(compiled.params.iter()), |row| {
-            Ok(StoredProperty {
-                id: row.get(0)?,
-                heading_id: row.get(1)?,
-                fact: PropertyFact {
-                    key: row.get(2)?,
-                    value: row.get(3)?,
-                    source: row.get(4)?,
-                    append: row.get::<_, i64>(5)? != 0,
-                    line_number: row.get(6)?,
-                },
-            })
-        })
+        .query_map(
+            params_from_iter(compiled.params.iter()),
+            stored_property_from_row,
+        )
         .map_err(|source| QueryShapeError::database("load_properties_relation.query", source))?;
     properties.extend(
         rows.collect::<Result<Vec<_>, _>>().map_err(|source| {
@@ -450,9 +461,7 @@ pub(in crate::query::result) fn load_effective_properties_from_relation(
             &mut effective,
         )?;
     }
-    for facts in effective.values_mut() {
-        facts.sort_by(|left, right| left.key.cmp(&right.key));
-    }
+    sort_effective_properties(&mut effective);
     Ok(effective)
 }
 
@@ -479,15 +488,10 @@ pub(in crate::query::result) fn load_effective_properties_from_compiled_relation
         QueryShapeError::database("load_effective_properties_relation.prepare", source)
     })?;
     let rows = statement
-        .query_map(params_from_iter(compiled.params.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                EffectivePropertyFact {
-                    key: row.get(1)?,
-                    value: Some(row.get(2)?),
-                },
-            ))
-        })
+        .query_map(
+            params_from_iter(compiled.params.iter()),
+            effective_property_from_row,
+        )
         .map_err(|source| {
             QueryShapeError::database("load_effective_properties_relation.query", source)
         })?;
@@ -525,12 +529,7 @@ pub(in crate::query::result) fn load_keywords_from_relation(
             &mut keywords,
         )?;
     }
-    keywords.sort_by(|left, right| {
-        left.heading_id
-            .cmp(&right.heading_id)
-            .then_with(|| left.fact.line_number.cmp(&right.fact.line_number))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_stored_keywords(&mut keywords);
     Ok(keywords)
 }
 
@@ -556,17 +555,10 @@ pub(in crate::query::result) fn load_keywords_from_compiled_relation(
         .prepare(&sql)
         .map_err(|source| QueryShapeError::database("load_keywords_relation.prepare", source))?;
     let rows = statement
-        .query_map(params_from_iter(compiled.params.iter()), |row| {
-            Ok(StoredKeyword {
-                id: row.get(0)?,
-                heading_id: row.get(1)?,
-                fact: KeywordFact {
-                    keyword: row.get(2)?,
-                    value: row.get(3)?,
-                    line_number: row.get(4)?,
-                },
-            })
-        })
+        .query_map(
+            params_from_iter(compiled.params.iter()),
+            stored_keyword_from_row,
+        )
         .map_err(|source| QueryShapeError::database("load_keywords_relation.query", source))?;
     keywords.extend(
         rows.collect::<Result<Vec<_>, _>>().map_err(|source| {
@@ -618,13 +610,7 @@ pub(in crate::query::result) fn load_root_tags_from_relation(
     }
     Ok(positioned
         .into_iter()
-        .map(|(heading_id, mut tags)| {
-            tags.sort_by_key(|(position, _)| *position);
-            (
-                heading_id,
-                tags.into_iter().map(|(_, tag)| tag).collect::<Vec<_>>(),
-            )
-        })
+        .map(|(heading_id, tags)| (heading_id, tags_in_position_order(tags)))
         .collect())
 }
 
@@ -693,13 +679,7 @@ pub(in crate::query::result) fn load_effective_tags_for_heading_ids(
 
     Ok(positioned_tags
         .into_iter()
-        .map(|(heading_id, mut tags)| {
-            tags.sort_by_key(|(position, _)| *position);
-            (
-                heading_id,
-                tags.into_iter().map(|(_, tag)| tag).collect::<Vec<_>>(),
-            )
-        })
+        .map(|(heading_id, tags)| (heading_id, tags_in_position_order(tags)))
         .collect())
 }
 
@@ -718,7 +698,7 @@ pub(in crate::query::result) fn load_properties(
         let sql = format!(
             "/* orgfdb:enrich-properties params={} */
              SELECT properties.id, properties.heading_id, properties.key, properties.value,
-                    properties.source, properties.append, properties.line_number, properties.source
+                    properties.source, properties.append, properties.line_number
              FROM properties
              WHERE properties.heading_id IN ({})",
             chunk.len(),
@@ -728,31 +708,14 @@ pub(in crate::query::result) fn load_properties(
             .prepare(&sql)
             .map_err(|source| QueryShapeError::database("load_properties.prepare", source))?;
         let rows = statement
-            .query_map(params_from_iter(chunk.iter()), |row| {
-                Ok(StoredProperty {
-                    id: row.get(0)?,
-                    heading_id: row.get(1)?,
-                    fact: PropertyFact {
-                        key: row.get(2)?,
-                        value: row.get(3)?,
-                        source: row.get(4)?,
-                        append: row.get::<_, i64>(5)? != 0,
-                        line_number: row.get(6)?,
-                    },
-                })
-            })
+            .query_map(params_from_iter(chunk.iter()), stored_property_from_row)
             .map_err(|source| QueryShapeError::database("load_properties.query", source))?;
         properties.extend(
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|source| QueryShapeError::database("load_properties.collect", source))?,
         );
     }
-    properties.sort_by(|left, right| {
-        left.heading_id
-            .cmp(&right.heading_id)
-            .then_with(|| left.fact.line_number.cmp(&right.fact.line_number))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_stored_properties(&mut properties);
     Ok(properties)
 }
 
@@ -784,15 +747,7 @@ pub(in crate::query::result) fn load_effective_properties(
             QueryShapeError::database("load_effective_properties.prepare", source)
         })?;
         let rows = statement
-            .query_map(params_from_iter(chunk.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    EffectivePropertyFact {
-                        key: row.get(1)?,
-                        value: Some(row.get(2)?),
-                    },
-                ))
-            })
+            .query_map(params_from_iter(chunk.iter()), effective_property_from_row)
             .map_err(|source| {
                 QueryShapeError::database("load_effective_properties.query", source)
             })?;
@@ -803,9 +758,7 @@ pub(in crate::query::result) fn load_effective_properties(
             effective.entry(heading_id).or_default().push(fact);
         }
     }
-    for facts in effective.values_mut() {
-        facts.sort_by(|left, right| left.key.cmp(&right.key));
-    }
+    sort_effective_properties(&mut effective);
     Ok(effective)
 }
 
@@ -833,29 +786,14 @@ pub(in crate::query::result) fn load_keywords(
             .prepare(&sql)
             .map_err(|source| QueryShapeError::database("load_keywords.prepare", source))?;
         let rows = statement
-            .query_map(params_from_iter(chunk.iter()), |row| {
-                Ok(StoredKeyword {
-                    id: row.get(0)?,
-                    heading_id: row.get(1)?,
-                    fact: KeywordFact {
-                        keyword: row.get(2)?,
-                        value: row.get(3)?,
-                        line_number: row.get(4)?,
-                    },
-                })
-            })
+            .query_map(params_from_iter(chunk.iter()), stored_keyword_from_row)
             .map_err(|source| QueryShapeError::database("load_keywords.query", source))?;
         keywords.extend(
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|source| QueryShapeError::database("load_keywords.collect", source))?,
         );
     }
-    keywords.sort_by(|left, right| {
-        left.heading_id
-            .cmp(&right.heading_id)
-            .then_with(|| left.fact.line_number.cmp(&right.fact.line_number))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_stored_keywords(&mut keywords);
     Ok(keywords)
 }
 

@@ -783,7 +783,7 @@ fn execution_matches_metadata_queries_and_boolean_composition() {
             closed_ts: None,
             archivedp: false,
             footnote_section_p: false,
-            all_tags_json: "[\"filetag\",\"project\"]".to_string(),
+            all_tags: vec!["filetag".to_string(), "project".to_string()],
         })])
     );
 

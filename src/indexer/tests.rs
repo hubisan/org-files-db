@@ -1,10 +1,11 @@
 use super::{
-    capture_stable_source_with, discover_org_files, discover_sources, read_filesystem_entries,
-    write_prepared_sources, ChangeApplicationRejection, ChangeApplicationResult,
-    ChangePlanningOptions, ChangePlanningResult, DiscoveredOrgFile, DiscoveryOptions, FileMetadata,
-    FileSnapshotReader, FtsBuild, IndexInvalidationSet, IndexedFile, Indexer, IndexerError,
-    InternalPathPolicy, PersistedFileSnapshot, PlannedCurrentFile, PlanningScope, RebuildOptions,
-    SourceWriteOptions, UnreadableEntryPolicy,
+    capture_stable_source_with, discover_org_files, discover_sources, extend_breadcrumbs_json,
+    read_filesystem_entries, write_prepared_sources, ChangeApplicationRejection,
+    ChangeApplicationResult, ChangePlanningOptions, ChangePlanningResult, DiscoveredOrgFile,
+    DiscoveryOptions, FileMetadata, FileSnapshotReader, FtsBuild, IndexInvalidationSet,
+    IndexedFile, Indexer, IndexerError, InternalPathPolicy, PersistedFileSnapshot,
+    PlannedCurrentFile, PlanningScope, RebuildOptions, SourceWriteOptions, UnreadableEntryPolicy,
+    EMPTY_BREADCRUMBS_JSON,
 };
 use crate::test_support::{write_file, TestDir};
 use crate::{
@@ -5966,7 +5967,7 @@ fn preparation_hashes_and_normalizes_one_stable_file_snapshot() {
                 path: canonical_path.clone(),
                 scan_root: test_dir.path().to_path_buf(),
             },
-            &config,
+            &config.parse_options(),
         )
         .expect("preparation should succeed");
 
@@ -5995,10 +5996,10 @@ fn unchanged_preparations_have_equal_source_derived_fields() {
     };
 
     let first = indexer
-        .prepare_discovered_file(discovered(), &config)
+        .prepare_discovered_file(discovered(), &config.parse_options())
         .expect("first preparation should succeed");
     let second = indexer
-        .prepare_discovered_file(discovered(), &config)
+        .prepare_discovered_file(discovered(), &config.parse_options())
         .expect("second preparation should succeed");
     assert_eq!(first, second);
 }
@@ -6046,7 +6047,7 @@ fn preparation_rejects_invalid_utf8_without_opening_a_database_transaction() {
                 path: canonical_path.clone(),
                 scan_root: test_dir.path().to_path_buf(),
             },
-            &config,
+            &config.parse_options(),
         )
         .expect_err("invalid UTF-8 should fail preparation");
     assert!(matches!(error, IndexerError::ReadFile { path, .. } if path == canonical_path));
@@ -6468,7 +6469,7 @@ fn change_planning_uses_captured_metadata_after_the_fast_path() {
         .plan_discovered_file_with_reader(
             discovered,
             Some(persisted),
-            &config,
+            &config.parse_options(),
             ChangePlanningOptions {
                 allow_empty: false,
                 verify_hashes: true,
@@ -8042,4 +8043,23 @@ fn ad_hoc_index_builds_trigram_only_for_substring() {
         assert_eq!(has_table("heading_trigram_fts"), substring);
         assert_eq!(substring_indexed, if substring { "1" } else { "0" });
     }
+}
+
+#[test]
+fn extended_breadcrumbs_json_matches_serde_serialization() {
+    let titles = [
+        "Root",
+        "",
+        "quote \" and backslash \\",
+        "tab\tnewline\ncontrol\u{1}",
+        "unicode ü 日本 🦀",
+        "brackets ] [ , :",
+    ];
+    let mut json = EMPTY_BREADCRUMBS_JSON.to_string();
+    for (count, title) in titles.iter().enumerate() {
+        json = extend_breadcrumbs_json(&json, title).expect("breadcrumbs should extend");
+        let expected = serde_json::to_string(&titles[..=count]).expect("titles should serialize");
+        assert_eq!(json, expected);
+    }
+    assert!(extend_breadcrumbs_json("not json", "x").is_err());
 }

@@ -18,9 +18,15 @@ pub(crate) fn id_chunk_capacity(connection: &Connection, fixed_parameters: usize
     limit - fixed_parameters
 }
 
+/// Orders `(position, tag)` pairs by stored tag position and drops the positions.
+pub(crate) fn tags_in_position_order(mut positioned: Vec<(i64, String)>) -> Vec<String> {
+    positioned.sort_by_key(|(position, _)| *position);
+    positioned.into_iter().map(|(_, tag)| tag).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{id_chunk_capacity, variable_number_limit};
+    use super::{id_chunk_capacity, tags_in_position_order, variable_number_limit};
     use rusqlite::{limits::Limit, Connection};
 
     #[test]
@@ -37,6 +43,18 @@ mod tests {
         connection
             .set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, previous)
             .expect("runtime variable limit should restore");
+    }
+
+    #[test]
+    fn tags_are_ordered_by_position() {
+        let positioned = vec![
+            (2, "c".to_string()),
+            (0, "a".to_string()),
+            (1, "b".to_string()),
+        ];
+
+        assert_eq!(tags_in_position_order(positioned), ["a", "b", "c"]);
+        assert!(tags_in_position_order(Vec::new()).is_empty());
     }
 
     #[test]

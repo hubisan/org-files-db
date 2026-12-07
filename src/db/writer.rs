@@ -441,45 +441,24 @@ impl DbWriter {
         Self::set_metadata_value(connection, key, if value { "1" } else { "0" })
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_level0_heading(
         connection: &Connection,
         heading: &HeadingRecord,
     ) -> Result<i64, DbWriteError> {
-        if heading.level != 0 || heading.parent_id.is_some() {
-            return Err(DbWriteError::InvalidInput(
-                "level 0 heading must have level = 0 and parent_id = NULL",
-            ));
-        }
-
-        let mut statement = prepare_insert_heading(connection, "insert_level0_heading")?;
-        insert_heading(connection, &mut statement, heading, "insert_level0_heading")
+        HeadingInserter::new(connection, "insert_level0_heading")?.insert_level0(heading)
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_headings(
         connection: &Connection,
         headings: &[HeadingRecord],
     ) -> Result<Vec<i64>, DbWriteError> {
-        let mut ids = Vec::with_capacity(headings.len());
-        let mut statement = prepare_insert_heading(connection, "insert_headings")?;
-        for heading in headings {
-            if heading.level == 0 {
-                return Err(DbWriteError::InvalidInput(
-                    "insert_headings only accepts regular headings with level > 0",
-                ));
-            }
-            if heading.parent_id.is_none() {
-                return Err(DbWriteError::InvalidInput(
-                    "regular headings must provide a parent_id",
-                ));
-            }
-            ids.push(insert_heading(
-                connection,
-                &mut statement,
-                heading,
-                "insert_headings",
-            )?);
-        }
-        Ok(ids)
+        let mut inserter = HeadingInserter::new(connection, "insert_headings")?;
+        headings
+            .iter()
+            .map(|heading| inserter.insert_child(heading))
+            .collect()
     }
 
     pub(crate) fn insert_todo_keywords(
@@ -487,7 +466,7 @@ impl DbWriter {
         rows: &[TodoKeywordRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO todo_keywords
                      (file_id, keyword, state_type, shortcut, sequence_no, source_kind,
                       source_keyword, source_line_number)
@@ -522,7 +501,7 @@ impl DbWriter {
         rows: &[TagRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare("INSERT INTO tags (heading_id, tag) VALUES (?1, ?2)")
+            .prepare_cached("INSERT INTO tags (heading_id, tag) VALUES (?1, ?2)")
             .map_err(|source| DbWriteError::Write {
                 operation: "insert_tags.prepare",
                 source,
@@ -543,7 +522,7 @@ impl DbWriter {
         rows: &[EffectiveTagRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO effective_tags (heading_id, file_id, tag, position)
                      VALUES (?1, ?2, ?3, ?4)",
             )
@@ -568,7 +547,7 @@ impl DbWriter {
     ) -> Result<Vec<i64>, DbWriteError> {
         let mut ids = Vec::with_capacity(rows.len());
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO timestamps
                      (heading_id, role, has_time, start_ts, end_ts, type, range_type, raw_value,
                       byte_start, byte_end, line_number)
@@ -607,7 +586,7 @@ impl DbWriter {
         rows: &[TimestampRepeaterRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO timestamp_repeaters
                      (timestamp_id, repeater_type, repeater_value, repeater_unit,
                       repeater_deadline_value, repeater_deadline_unit,
@@ -644,7 +623,7 @@ impl DbWriter {
         rows: &[KeywordRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO keywords (heading_id, keyword, value, line_number)
                      VALUES (?1, ?2, ?3, ?4)",
             )
@@ -673,7 +652,7 @@ impl DbWriter {
         rows: &[PropertyRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO properties (heading_id, key, value, source, append, line_number)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
@@ -704,7 +683,7 @@ impl DbWriter {
         rows: &[EffectivePropertyRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO effective_properties
                  (heading_id, file_id, key, local_value, effective_value)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -735,7 +714,7 @@ impl DbWriter {
         rows: &[OutlinePathRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO outline_path
                      (heading_id, file_id, parent_id, depth, materialized_path, breadcrumbs_json)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -767,7 +746,7 @@ impl DbWriter {
         rows: &[LinkRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO links
                      (id, file_id, heading_id, byte_start, byte_end, line, source_context, format,
                       raw, raw_target, raw_description, link_type, path, search_option,
@@ -828,7 +807,7 @@ impl DbWriter {
         }
 
         let mut statement = connection
-            .prepare("INSERT INTO heading_fts (rowid, title, body) VALUES (?1, ?2, ?3)")
+            .prepare_cached("INSERT INTO heading_fts (rowid, title, body) VALUES (?1, ?2, ?3)")
             .map_err(|source| DbWriteError::Write {
                 operation: "insert_heading_fts.prepare",
                 source,
@@ -852,12 +831,7 @@ impl DbWriter {
             operation: "rebuild_heading_fts.probe",
             source,
         })? {
-            return Err(DbWriteError::UnsupportedBackendFeature {
-                feature: "SQLite FTS5",
-                message:
-                    "SQLite FTS5 was requested, but the opened SQLite connection does not support FTS5"
-                        .to_string(),
-            });
+            return Err(DbWriteError::fts5_unavailable());
         }
 
         connection
@@ -933,7 +907,7 @@ impl DbWriter {
         rows: &[HeadingTextSegmentRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO heading_text_segments
                      (heading_id, field, text_start, byte_start, line, column_number)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -965,7 +939,7 @@ impl DbWriter {
         rows: &[HeadingBodyRecord],
     ) -> Result<(), DbWriteError> {
         let mut statement = connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO heading_bodies
                      (heading_id, body_text, body_byte_start, body_byte_end)
                      VALUES (?1, ?2, ?3, ?4)",
@@ -988,6 +962,18 @@ impl DbWriter {
                 })?;
         }
         Ok(())
+    }
+}
+
+impl DbWriteError {
+    /// The error for an FTS5 request on a SQLite build without FTS5.
+    pub(crate) fn fts5_unavailable() -> Self {
+        Self::UnsupportedBackendFeature {
+            feature: "SQLite FTS5",
+            message:
+                "SQLite FTS5 was requested, but the opened SQLite connection does not support FTS5"
+                    .to_string(),
+        }
     }
 }
 
@@ -1043,12 +1029,64 @@ impl std::error::Error for DbWriteError {
     }
 }
 
+/// Inserts headings through one prepared statement, so a document with many
+/// headings compiles the insert once instead of once per heading.
+pub(crate) struct HeadingInserter<'conn> {
+    connection: &'conn Connection,
+    statement: rusqlite::CachedStatement<'conn>,
+}
+
+impl<'conn> HeadingInserter<'conn> {
+    pub(crate) fn new(
+        connection: &'conn Connection,
+        operation: &'static str,
+    ) -> Result<Self, DbWriteError> {
+        Ok(Self {
+            connection,
+            statement: prepare_insert_heading(connection, operation)?,
+        })
+    }
+
+    pub(crate) fn insert_level0(&mut self, heading: &HeadingRecord) -> Result<i64, DbWriteError> {
+        if heading.level != 0 || heading.parent_id.is_some() {
+            return Err(DbWriteError::InvalidInput(
+                "level 0 heading must have level = 0 and parent_id = NULL",
+            ));
+        }
+        insert_heading(
+            self.connection,
+            &mut self.statement,
+            heading,
+            "insert_level0_heading",
+        )
+    }
+
+    pub(crate) fn insert_child(&mut self, heading: &HeadingRecord) -> Result<i64, DbWriteError> {
+        if heading.level == 0 {
+            return Err(DbWriteError::InvalidInput(
+                "insert_headings only accepts regular headings with level > 0",
+            ));
+        }
+        if heading.parent_id.is_none() {
+            return Err(DbWriteError::InvalidInput(
+                "regular headings must provide a parent_id",
+            ));
+        }
+        insert_heading(
+            self.connection,
+            &mut self.statement,
+            heading,
+            "insert_headings",
+        )
+    }
+}
+
 fn prepare_insert_heading<'conn>(
     connection: &'conn Connection,
     operation: &'static str,
-) -> Result<rusqlite::Statement<'conn>, DbWriteError> {
+) -> Result<rusqlite::CachedStatement<'conn>, DbWriteError> {
     connection
-        .prepare(
+        .prepare_cached(
             "INSERT INTO headings
              (id, file_id, parent_id, level, line_number, byte_start, byte_end, title, title_raw,
               todo_keyword, todo_type, priority, scheduled_raw, scheduled_ts, scheduled_has_time,

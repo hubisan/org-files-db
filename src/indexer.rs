@@ -6,7 +6,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{types::ValueRef, Connection, OptionalExtension, TransactionBehavior};
+use rayon::prelude::*;
+use rusqlite::{types::ValueRef, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -14,7 +15,7 @@ use crate::{
     db::{
         advance_index_generation, open_database_with_schema, sqlite_supports_fts5, AffectedFile,
         AffectedFileAction, DbError, DbWriteError, DbWriter, EffectivePropertyRecord,
-        EffectiveTagRecord, FileRecordInput, HeadingBodyRecord, HeadingRecord,
+        EffectiveTagRecord, FileRecordInput, HeadingBodyRecord, HeadingInserter, HeadingRecord,
         HeadingTextSegmentRecord, IndexGenerationChange, KeywordRecord, LinkRecord,
         OutlinePathRecord, PropertyRecord, SchemaDefinition, TagRecord, TimestampRecord,
         TimestampRepeaterRecord, TodoKeywordRecord, CURRENT_SCHEMA_VERSION,
@@ -251,10 +252,7 @@ where
                 })
             })?;
         if config.search.fts5_enabled && !fts_backend_available {
-            return Err(IndexerError::Write(DbWriteError::UnsupportedBackendFeature {
-                feature: "SQLite FTS5",
-                message: "SQLite FTS5 was requested, but the opened SQLite connection does not support FTS5".to_string(),
-            }));
+            return Err(IndexerError::Write(DbWriteError::fts5_unavailable()));
         }
         let context = IndexingContext::from_config(config, fts_backend_available);
         let context_comparison = context.compare(connection).map_err(IndexerError::Write)?;
@@ -275,11 +273,7 @@ where
         }
         let discovery = discover_org_files(config)?;
         if let Some(expected) = planned_root_evidence.as_ref() {
-            let current = SourceRootEvidenceSet::capture(config)
-                .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
-            expected
-                .ensure_unchanged(&current)
-                .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
+            ensure_source_roots_unchanged(expected, config)?;
         }
         let invalidations = match context_comparison {
             IndexingContextComparison::Compatible => IndexInvalidationSet::default(),
@@ -334,6 +328,11 @@ where
             deleted: Vec::new(),
             failed: Vec::new(),
         };
+        // Matching against persisted rows stays sequential; reading, hashing
+        // and parsing the in-scope files runs in parallel. The indexed collect
+        // keeps discovery order, so the plan is identical to a sequential run.
+        let parse_options = config.parse_options();
+        let mut slots = Vec::with_capacity(discovery_files.len());
         for discovered in discovery_files {
             let persisted = by_identity.remove(&discovered.identity).or_else(|| {
                 discovered
@@ -343,23 +342,56 @@ where
             });
             if !scope.includes(&discovered.path, &discovered.identity, persisted.as_ref()) {
                 if let Some(persisted) = persisted.as_ref() {
-                    plan.unchanged
-                        .push(PlannedFile::from_persisted(&discovered, persisted));
+                    slots.push(PlanningSlot::OutOfScope(PlannedFile::from_persisted(
+                        &discovered,
+                        persisted,
+                    )));
                 }
                 continue;
             }
-            let failed_path = discovered.path.clone();
-            let failed_identity = discovered.identity.clone();
-            match self.plan_discovered_file(discovered, persisted, config, options, reparse_all) {
-                Ok(PlannedCurrentFile::Unchanged(file)) => plan.unchanged.push(file),
-                Ok(PlannedCurrentFile::MetadataOnly(file)) => plan.metadata_only.push(file),
-                Ok(PlannedCurrentFile::Created(file)) => plan.created.push(file),
-                Ok(PlannedCurrentFile::Modified(file)) => plan.modified.push(file),
-                Err(error) => plan.failed.push(FailedChange {
-                    path: failed_path,
-                    identity: failed_identity,
-                    error,
-                }),
+            slots.push(PlanningSlot::InScope(discovered, persisted));
+        }
+        let planned: Vec<PlanningOutcome> = slots
+            .into_par_iter()
+            .map(|slot| match slot {
+                PlanningSlot::OutOfScope(file) => {
+                    PlanningOutcome::Planned(PlannedCurrentFile::Unchanged(file))
+                }
+                PlanningSlot::InScope(discovered, persisted) => {
+                    let path = discovered.path.clone();
+                    let identity = discovered.identity.clone();
+                    match self.plan_discovered_file(
+                        discovered,
+                        persisted,
+                        &parse_options,
+                        options,
+                        reparse_all,
+                    ) {
+                        Ok(planned) => PlanningOutcome::Planned(planned),
+                        Err(error) => PlanningOutcome::Failed(FailedChange {
+                            path,
+                            identity,
+                            error,
+                        }),
+                    }
+                }
+            })
+            .collect();
+        for outcome in planned {
+            match outcome {
+                PlanningOutcome::Planned(PlannedCurrentFile::Unchanged(file)) => {
+                    plan.unchanged.push(file)
+                }
+                PlanningOutcome::Planned(PlannedCurrentFile::MetadataOnly(file)) => {
+                    plan.metadata_only.push(file)
+                }
+                PlanningOutcome::Planned(PlannedCurrentFile::Created(file)) => {
+                    plan.created.push(file)
+                }
+                PlanningOutcome::Planned(PlannedCurrentFile::Modified(file)) => {
+                    plan.modified.push(file)
+                }
+                PlanningOutcome::Failed(failed) => plan.failed.push(failed),
             }
         }
         for persisted in by_identity
@@ -416,11 +448,7 @@ where
         let ActionableChangePlan { plan } = actionable;
         let should_optimize_planner_statistics = plan.has_index_changes();
         if let Some(expected) = plan.source_root_evidence.as_ref() {
-            let current = SourceRootEvidenceSet::capture(config)
-                .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
-            expected
-                .ensure_unchanged(&current)
-                .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
+            ensure_source_roots_unchanged(expected, config)?;
         }
         // Revalidate every current source before a write transaction. This also
         // rejects plans whose prepared evidence is no longer current. Unchanged
@@ -455,7 +483,7 @@ where
             })
         })?;
         if config.search.fts5_enabled && !fts_available {
-            return Err(IndexerError::Write(DbWriteError::UnsupportedBackendFeature { feature: "SQLite FTS5", message: "SQLite FTS5 was requested, but the opened SQLite connection does not support FTS5".to_string() }));
+            return Err(IndexerError::Write(DbWriteError::fts5_unavailable()));
         }
         let current_context = IndexingContext::from_config(config, fts_available);
         if fts_available != plan.fts_backend_available || current_context != plan.planning_context {
@@ -488,11 +516,7 @@ where
             &plan.scope,
         )?;
         if let Some(expected) = plan.source_root_evidence.as_ref() {
-            let current = SourceRootEvidenceSet::capture(config)
-                .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
-            expected
-                .ensure_unchanged(&current)
-                .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
+            ensure_source_roots_unchanged(expected, config)?;
         }
         let mut observed = rediscovery
             .files
@@ -560,23 +584,11 @@ where
             DbWriter::delete_file(&tx, file.file_id).map_err(IndexerError::Write)?;
         }
         let changed_source_paths = if plan.scope.is_all() || should_optimize_planner_statistics {
-            if config.search.fts5_enabled {
-                DbWriter::rebuild_heading_fts(&tx, config.search.index_body_text)
-                    .map_err(IndexerError::Write)?;
-                DbWriter::rebuild_heading_trigram_fts(&tx, config.search.substring_search)
-                    .map_err(IndexerError::Write)?;
-                persist_search_trust_metadata(
-                    &tx,
-                    true,
-                    config.search.index_body_text,
-                    config.search.substring_search,
-                )
-                .map_err(IndexerError::Write)?;
-            } else {
-                DbWriter::rebuild_heading_trigram_fts(&tx, false).map_err(IndexerError::Write)?;
-                persist_search_trust_metadata(&tx, false, false, false)
-                    .map_err(IndexerError::Write)?;
-            }
+            rebuild_search_indexes(
+                &tx,
+                FtsBuild::from_config(config),
+                config.search.index_body_text,
+            )?;
             // Index invalidations can change how every link resolves, so they take the full pass.
             let resolution_report = if plan.invalidations.is_empty() {
                 LinkResolver::resolve_scoped(
@@ -597,11 +609,7 @@ where
         filesystem_changes.apply(&tx, &mut generation_change)?;
         before_final_root_validation();
         if let Some(expected) = plan.source_root_evidence.as_ref() {
-            let current = SourceRootEvidenceSet::capture(config)
-                .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
-            expected
-                .ensure_unchanged(&current)
-                .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
+            ensure_source_roots_unchanged(expected, config)?;
             expected
                 .persist(&tx)
                 .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
@@ -628,14 +636,14 @@ where
         &self,
         discovered: DiscoveredOrgFile,
         persisted: Option<PersistedFileSnapshot>,
-        config: &Config,
+        parse_options: &ParseOptions,
         options: ChangePlanningOptions,
         reparse_all: bool,
     ) -> Result<PlannedCurrentFile, IndexerError> {
         self.plan_discovered_file_with_reader(
             discovered,
             persisted,
-            config,
+            parse_options,
             options,
             reparse_all,
             &mut FilesystemSnapshotReader,
@@ -646,7 +654,7 @@ where
         &self,
         discovered: DiscoveredOrgFile,
         persisted: Option<PersistedFileSnapshot>,
-        config: &Config,
+        parse_options: &ParseOptions,
         options: ChangePlanningOptions,
         reparse_all: bool,
         reader: &mut R,
@@ -691,7 +699,7 @@ where
                 });
             }
             let expected_file_record = persisted_file_record(persisted, &discovered.path);
-            let prepared = self.prepare_captured_file(discovered, config, captured)?;
+            let prepared = self.prepare_captured_file(discovered, parse_options, captured)?;
             return Ok(PlannedCurrentFile::Modified(PlannedPreparedFile {
                 existing_file_id: Some(persisted.file_id),
                 expected_file_record: Some(expected_file_record),
@@ -699,7 +707,7 @@ where
             }));
         }
 
-        let prepared = self.prepare_captured_file(discovered, config, captured)?;
+        let prepared = self.prepare_captured_file(discovered, parse_options, captured)?;
         Ok(PlannedCurrentFile::Created(PlannedPreparedFile {
             existing_file_id: None,
             expected_file_record: None,
@@ -749,12 +757,7 @@ where
             })
         })?;
         if config.search.fts5_enabled && !fts_backend_available {
-            return Err(IndexerError::Write(DbWriteError::UnsupportedBackendFeature {
-                feature: "SQLite FTS5",
-                message:
-                    "SQLite FTS5 was requested, but the opened SQLite connection does not support FTS5"
-                        .to_string(),
-            }));
+            return Err(IndexerError::Write(DbWriteError::fts5_unavailable()));
         }
         let indexing_context = IndexingContext::from_config(config, fts_backend_available);
 
@@ -772,12 +775,7 @@ where
                 unreadable_entries: UnreadableEntryPolicy::Fail,
             },
         )?;
-        source_root_evidence
-            .ensure_unchanged(
-                &SourceRootEvidenceSet::capture(config)
-                    .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?,
-            )
-            .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
+        ensure_source_roots_unchanged(&source_root_evidence, config)?;
         if files.is_empty() && !had_exclusion_match {
             let existing_indexed_files = existing_indexed_file_count(connection)?;
             if existing_indexed_files > 0 && !options.allow_empty {
@@ -793,12 +791,7 @@ where
             .map(SourceFailure::skip_diagnostic)
             .collect();
         let filesystem_entries = read_filesystem_entries(filesystem_entries)?;
-        source_root_evidence
-            .ensure_unchanged(
-                &SourceRootEvidenceSet::capture(config)
-                    .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?,
-            )
-            .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
+        ensure_source_roots_unchanged(&source_root_evidence, config)?;
 
         let tx = connection
             .transaction()
@@ -818,25 +811,14 @@ where
             skipped_diagnostics,
             SourceWriteOptions {
                 index_body_text: config.search.index_body_text,
-                fts: if config.search.fts5_enabled {
-                    FtsBuild::Enabled {
-                        substring: config.search.substring_search,
-                    }
-                } else {
-                    FtsBuild::Disabled
-                },
+                fts: FtsBuild::from_config(config),
             },
         )?;
 
         let _resolution_report =
             LinkResolver::resolve_all(&tx, &indexed_universe).map_err(IndexerError::Write)?;
         indexing_context.persist(&tx).map_err(IndexerError::Write)?;
-        source_root_evidence
-            .ensure_unchanged(
-                &SourceRootEvidenceSet::capture(config)
-                    .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?,
-            )
-            .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
+        ensure_source_roots_unchanged(&source_root_evidence, config)?;
         source_root_evidence
             .persist(&tx)
             .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
@@ -857,23 +839,22 @@ where
     fn prepare_discovered_file(
         &self,
         discovered: DiscoveredOrgFile,
-        config: &Config,
+        parse_options: &ParseOptions,
     ) -> Result<PreparedFile, IndexerError> {
         let captured = capture_stable_source(&discovered.path)?;
-        self.prepare_captured_file(discovered, config, captured)
+        self.prepare_captured_file(discovered, parse_options, captured)
     }
 
     fn prepare_captured_file(
         &self,
         discovered: DiscoveredOrgFile,
-        config: &Config,
+        parse_options: &ParseOptions,
         captured: CapturedSource,
     ) -> Result<PreparedFile, IndexerError> {
         let path = discovered.path;
         let identity = discovered.identity;
         let CapturedSource { bytes, snapshot } = captured;
         let content = decode_captured_source(&path, bytes)?;
-        let parse_options = config.parse_options();
         let todo_keywords = resolve_todo_keywords_with_default_source(
             &content,
             &parse_options.todo_keywords,
@@ -886,7 +867,7 @@ where
                 &content,
                 &ParseOptions {
                     todo_keywords: todo_keywords.effective.clone(),
-                    link_scanner: parse_options.link_scanner,
+                    link_scanner: parse_options.link_scanner.clone(),
                 },
             )
             .map_err(|diagnostic| IndexerError::Parse {
@@ -903,6 +884,34 @@ where
             path,
         })
     }
+}
+
+/// One discovered file during change planning, before its parallel step.
+enum PlanningSlot {
+    /// Outside the planning scope: kept from its persisted snapshot.
+    OutOfScope(PlannedFile),
+    /// Inside the scope: compared against disk and parsed when changed.
+    InScope(DiscoveredOrgFile, Option<PersistedFileSnapshot>),
+}
+
+/// Fails when the source roots changed since `expected` was captured.
+fn ensure_source_roots_unchanged(
+    expected: &SourceRootEvidenceSet,
+    config: &Config,
+) -> Result<(), IndexerError> {
+    let current = SourceRootEvidenceSet::capture(config)
+        .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))?;
+    expected
+        .ensure_unchanged(&current)
+        .map_err(|source| IndexerError::SourceRootEvidence(Box::new(source)))
+}
+
+/// The result of planning one discovered file. Most files take the large
+/// `Planned` variant, so boxing it would only add an allocation per file.
+#[allow(clippy::large_enum_variant)]
+enum PlanningOutcome {
+    Planned(PlannedCurrentFile),
+    Failed(FailedChange),
 }
 
 fn optimize_planner_statistics(connection: &Connection) {

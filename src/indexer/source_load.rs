@@ -8,6 +8,18 @@ pub(crate) enum FtsBuild {
     Enabled { substring: bool },
 }
 
+impl FtsBuild {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        if config.search.fts5_enabled {
+            Self::Enabled {
+                substring: config.search.substring_search,
+            }
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SourceWriteOptions {
     pub(crate) index_body_text: bool,
@@ -39,17 +51,52 @@ impl<P: OrgParserCore> Indexer<P> {
         files: Vec<DiscoveredOrgFile>,
         config: &Config,
     ) -> (Vec<PreparedFile>, Vec<SourceFailure>) {
-        let mut prepared = Vec::with_capacity(files.len());
+        let parse_options = config.parse_options();
+        // Files are independent: read, hash and parse them in parallel. The
+        // indexed collect keeps discovery order, so file ids and diagnostics
+        // stay deterministic.
+        let results: Vec<(PathBuf, Result<PreparedFile, IndexerError>)> = files
+            .into_par_iter()
+            .map(|discovered| {
+                let path = discovered.path.clone();
+                (
+                    path,
+                    self.prepare_discovered_file(discovered, &parse_options),
+                )
+            })
+            .collect();
+        let mut prepared = Vec::with_capacity(results.len());
         let mut failures = Vec::new();
-        for discovered in files {
-            let path = discovered.path.clone();
-            match self.prepare_discovered_file(discovered, config) {
+        for (path, result) in results {
+            match result {
                 Ok(file) => prepared.push(file),
                 Err(error) => failures.push(SourceFailure { path, error }),
             }
         }
         (prepared, failures)
     }
+}
+
+/// Rebuilds the heading full-text indexes from the current headings and
+/// records which search features the database can be trusted for.
+pub(in crate::indexer) fn rebuild_search_indexes(
+    tx: &Connection,
+    fts: FtsBuild,
+    index_body_text: bool,
+) -> Result<(), IndexerError> {
+    match fts {
+        FtsBuild::Enabled { substring } => {
+            DbWriter::rebuild_heading_fts(tx, index_body_text).map_err(IndexerError::Write)?;
+            DbWriter::rebuild_heading_trigram_fts(tx, substring).map_err(IndexerError::Write)?;
+            persist_search_trust_metadata(tx, true, index_body_text, substring)
+                .map_err(IndexerError::Write)?;
+        }
+        FtsBuild::Disabled => {
+            DbWriter::rebuild_heading_trigram_fts(tx, false).map_err(IndexerError::Write)?;
+            persist_search_trust_metadata(tx, false, false, false).map_err(IndexerError::Write)?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads metadata for discovered filesystem entries; entries that vanished are dropped.
@@ -127,19 +174,7 @@ pub(in crate::indexer) fn write_prepared_sources(
         report.indexed_files.push(indexed_file);
     }
 
-    match options.fts {
-        FtsBuild::Enabled { substring } => {
-            DbWriter::rebuild_heading_fts(tx, options.index_body_text)
-                .map_err(IndexerError::Write)?;
-            DbWriter::rebuild_heading_trigram_fts(tx, substring).map_err(IndexerError::Write)?;
-            persist_search_trust_metadata(tx, true, options.index_body_text, substring)
-                .map_err(IndexerError::Write)?;
-        }
-        FtsBuild::Disabled => {
-            DbWriter::rebuild_heading_trigram_fts(tx, false).map_err(IndexerError::Write)?;
-            persist_search_trust_metadata(tx, false, false, false).map_err(IndexerError::Write)?;
-        }
-    }
+    rebuild_search_indexes(tx, options.fts, options.index_body_text)?;
 
     Ok(report)
 }

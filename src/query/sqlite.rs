@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::priority::normalize_priority;
 use super::result::QueryExecutionOptions;
-use super::sql_support::id_chunk_capacity;
+use super::sql_support::{id_chunk_capacity, tags_in_position_order};
 use super::{
     ensure_relative_dates_resolved, resolve_relative_dates, resolve_temporal_bounds,
     QueryDateResolutionOptions, QueryTarget, QueryValidationOptions, QueryValue, ValidatedArg,

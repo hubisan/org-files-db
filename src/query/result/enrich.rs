@@ -17,16 +17,33 @@ impl EnrichmentContext {
         connection: &Connection,
         rows: &QueryRows,
         includes: &[QueryInclude],
+        output_mode: QueryOutputMode,
     ) -> Result<Self, QueryShapeError> {
-        let include_set = includes.iter().copied().collect::<BTreeSet<_>>();
-        let (matched_file_ids, matched_heading_ids, matched_link_rows) = collect_matched_ids(rows);
+        let is_link_rows = matches!(rows, QueryRows::Links(_));
+        // Link results read no heading metadata beyond path, source and target.
+        let include_set = includes
+            .iter()
+            .copied()
+            .filter(|include| {
+                !is_link_rows
+                    || matches!(
+                        include,
+                        QueryInclude::Path | QueryInclude::Source | QueryInclude::Target
+                    )
+            })
+            .collect::<BTreeSet<_>>();
+        // Flat link results never read heading tags; every other shape does.
+        let load_tags = !(is_link_rows && output_mode == QueryOutputMode::Flat);
+        let (matched_file_ids, matched_heading_ids) = collect_matched_ids(rows);
 
         let mut relevant_file_ids = matched_file_ids.clone();
 
-        for link in &matched_link_rows {
-            relevant_file_ids.insert(link.file_id);
-            if let Some(file_id) = link.target_file_id {
-                relevant_file_ids.insert(file_id);
+        if let QueryRows::Links(link_rows) = rows {
+            for link in link_rows {
+                relevant_file_ids.insert(link.file_id);
+                if let Some(file_id) = link.target_file_id {
+                    relevant_file_ids.insert(file_id);
+                }
             }
         }
 
@@ -51,32 +68,13 @@ impl EnrichmentContext {
             HashMap::new()
         };
 
-        for links in links_by_file.values() {
-            for link in links {
-                relevant_file_ids.insert(link.file_id);
-                if let Some(file_id) = link.target_file_id {
-                    relevant_file_ids.insert(file_id);
-                }
-            }
-        }
-        for links in backlinks_by_file.values() {
-            for link in links {
-                relevant_file_ids.insert(link.file_id);
-                if let Some(file_id) = link.target_file_id {
-                    relevant_file_ids.insert(file_id);
-                }
-            }
-        }
-        for links in links_by_heading.values() {
-            for link in links {
-                relevant_file_ids.insert(link.file_id);
-                if let Some(file_id) = link.target_file_id {
-                    relevant_file_ids.insert(file_id);
-                }
-            }
-        }
-        for links in backlinks_by_heading.values() {
-            for link in links {
+        for link_map in [
+            &links_by_file,
+            &backlinks_by_file,
+            &links_by_heading,
+            &backlinks_by_heading,
+        ] {
+            for link in link_map.values().flatten() {
                 relevant_file_ids.insert(link.file_id);
                 if let Some(file_id) = link.target_file_id {
                     relevant_file_ids.insert(file_id);
@@ -89,23 +87,17 @@ impl EnrichmentContext {
         sort_link_map_groups(&mut backlinks_by_file, &files)?;
         sort_link_map_groups(&mut links_by_heading, &files)?;
         sort_link_map_groups(&mut backlinks_by_heading, &files)?;
-        let headings = load_headings_for_files(connection, &relevant_file_ids)?;
+        let headings = load_headings_for_files(connection, &relevant_file_ids, load_tags)?;
         let metadata_heading_ids =
             matched_metadata_heading_ids(&matched_heading_ids, &matched_file_ids, &files);
-        let direct_property_heading_ids = metadata_heading_ids.clone();
 
         let mut properties = HashMap::new();
-        let loaded_properties = if include_set.contains(&QueryInclude::Properties) {
-            Some(load_properties(connection, &direct_property_heading_ids)?)
-        } else {
-            None
-        };
-        if let Some(loaded_properties) = loaded_properties.as_ref() {
-            for property in loaded_properties {
+        if include_set.contains(&QueryInclude::Properties) {
+            for property in load_properties(connection, &metadata_heading_ids)? {
                 properties
                     .entry(property.heading_id)
                     .or_insert_with(Vec::new)
-                    .push(property.fact.clone());
+                    .push(property.fact);
             }
         }
 
@@ -282,6 +274,22 @@ impl EnrichmentContext {
         includes: &[QueryInclude],
     ) -> Result<LinkResultNode, QueryShapeError> {
         let file = self.file(row.file_id)?;
+        let wants_path = includes.contains(&QueryInclude::Path);
+        let wants_source = includes.contains(&QueryInclude::Source);
+        let source_path = if wants_path || wants_source {
+            Some(self.path_entries_for_link_source(row.heading_id)?)
+        } else {
+            None
+        };
+        let (node_path, source_path) = match (wants_path, wants_source) {
+            (true, true) => (source_path.clone(), source_path),
+            (true, false) => (source_path, None),
+            (false, true) => (None, source_path),
+            (false, false) => (None, None),
+        };
+        let source = source_path
+            .map(|path| self.link_source_with_path(row.file_id, row.heading_id, path))
+            .transpose()?;
         Ok(LinkResultNode {
             kind: public_result_kind(ResultDomain::Links, row.heading_level),
             matched: true,
@@ -310,14 +318,8 @@ impl EnrichmentContext {
                 byte_start: Some(row.byte_start),
                 byte_end: Some(row.byte_end),
             },
-            node_path: includes
-                .contains(&QueryInclude::Path)
-                .then(|| self.path_entries_for_link_source(row.heading_id))
-                .transpose()?,
-            source: includes
-                .contains(&QueryInclude::Source)
-                .then(|| self.link_source(row.file_id, row.heading_id))
-                .transpose()?,
+            node_path,
+            source,
             target: includes
                 .contains(&QueryInclude::Target)
                 .then(|| self.link_target_from_row(row))
@@ -417,7 +419,7 @@ impl EnrichmentContext {
                 )));
             } else {
                 let heading_path = self.heading_chain_without_root(row.heading_id)?;
-                let parent = ensure_heading_outline_path(file_node, &heading_path, self, &[])?;
+                let parent = ensure_heading_outline_path(file_node, &heading_path, self)?;
                 let parent_id = parent.id;
                 let children = parent.children.as_mut().ok_or_else(|| {
                     QueryShapeError::missing(format!(
@@ -442,10 +444,10 @@ impl EnrichmentContext {
         links: Option<&Vec<StoredLink>>,
     ) -> Result<Vec<IncludedLink>, QueryShapeError> {
         links
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default()
-            .into_iter()
-            .map(|link| self.included_link(&link))
+            .iter()
+            .map(|link| self.included_link(link))
             .collect()
     }
 
@@ -477,20 +479,24 @@ impl EnrichmentContext {
                 byte_start: Some(link.byte_start),
                 byte_end: Some(link.byte_end),
             },
-            source_path: source_path.clone(),
-            source: self.link_source(link.file_id, link.heading_id)?,
+            source: self.link_source_with_path(
+                link.file_id,
+                link.heading_id,
+                source_path.clone(),
+            )?,
+            source_path,
             target: self.link_target_from_stored(link)?,
         })
     }
 
-    pub(in crate::query::result) fn link_source(
+    pub(in crate::query::result) fn link_source_with_path(
         &self,
         file_id: i64,
         heading_id: i64,
+        source_path: Vec<PathEntry>,
     ) -> Result<LinkSource, QueryShapeError> {
         let file = self.file(file_id)?;
         let heading = self.heading(heading_id)?;
-        let source_path = self.path_entries_for_link_source(heading_id)?;
         Ok(LinkSource {
             file: FileRef {
                 id: file.id,

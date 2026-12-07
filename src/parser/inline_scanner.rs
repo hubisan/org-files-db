@@ -21,9 +21,9 @@ use std::{collections::HashSet, ops::Range};
 use super::inline_entities::is_entity;
 use super::line_index::LineIndex;
 use super::line_lexer::{classify_line, lines, Line, LineClass};
-use super::link_scanner::bracket_link_at;
+use super::link_scanner::{bracket_link_at, protocol_is_enabled};
 use super::model::{ParsedTimestamp, TodoKeywordConfig};
-use super::structure_scanner::{RegionKind, Structure};
+use super::structure_scanner::{hides_content, RegionKind, Structure};
 use super::timestamp_raw::{body_timestamp, inline_timestamp_length};
 use super::title::{source_title_from_content_line, split_headline_title};
 
@@ -77,7 +77,7 @@ pub(super) fn scan_inline(
         // tags. Org parses its objects as a text of its own that starts there.
         let title = source_title_from_content_line(content, heading.headline.start);
         let mut start =
-            title.range.start + split_headline_title(&title.raw, todo_keywords).text_start;
+            title.range.start + split_headline_title(title.raw, todo_keywords).text_start;
         // Org drops the word `COMMENT` from the title, with no blank needed behind it.
         if let Some(after) = content[start..title.range.end].strip_prefix("COMMENT") {
             start = title.range.end - after.trim_start_matches([' ', '\t']).len();
@@ -176,13 +176,6 @@ pub(super) fn blanked_body_text(content: &str, structure: &Structure) -> String 
     }
     // Only ASCII bytes were written over whole characters or ASCII bytes.
     String::from_utf8(buf).unwrap_or_default()
-}
-
-/// Blocks whose content is no Org markup at all (`verse` keeps its objects).
-pub(super) fn hides_content(block_name: &str) -> bool {
-    ["src", "example", "export", "comment"]
-        .iter()
-        .any(|name| block_name.eq_ignore_ascii_case(name))
 }
 
 /// Width of the leading blanks of `text`, a tab reaching the next multiple of 8 (Org's
@@ -1182,7 +1175,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn bracket_link(&mut self, pos: usize, region: &Range<usize>, depth: usize) -> Option<Node> {
-        let link = bracket_link_at(self.text, pos, self.protocols)?;
+        let link = bracket_link_at(self.text, pos)?;
         if link.end > region.end {
             return None;
         }
@@ -1477,7 +1470,7 @@ fn link_protocol<'t>(
         .position(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')))?;
     (text.as_bytes()[length] == b':'
         && length > 0
-        && protocols.contains(&text[..length].to_ascii_lowercase()))
+        && protocol_is_enabled(protocols, &text[..length]))
     .then_some(&text[..length])
 }
 

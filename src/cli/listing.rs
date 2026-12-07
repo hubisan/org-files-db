@@ -28,7 +28,7 @@ pub(super) fn headings_rows_for_json(
     if exclude_root {
         rows.retain(|row| row.level > 0);
     }
-    rows.into_iter().map(HeadingJsonRow::try_from).collect()
+    Ok(rows.into_iter().map(HeadingJsonRow::from).collect())
 }
 
 pub(super) fn links_rows_for_json(connection: &Connection) -> Result<Vec<LinkJsonRow>, CliError> {
@@ -92,11 +92,9 @@ pub(super) struct LinkJsonRow {
     pub(super) line: i64,
 }
 
-impl TryFrom<HeadingListRow> for HeadingJsonRow {
-    type Error = CliError;
-
-    fn try_from(row: HeadingListRow) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<HeadingListRow> for HeadingJsonRow {
+    fn from(row: HeadingListRow) -> Self {
+        Self {
             id: row.id,
             file_id: row.file_id,
             file_path: row.file_path,
@@ -119,7 +117,7 @@ impl TryFrom<HeadingListRow> for HeadingJsonRow {
             archivedp: row.archivedp,
             footnote_section_p: row.footnote_section_p,
             all_tags: row.all_tags,
-        })
+        }
     }
 }
 

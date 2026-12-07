@@ -30,7 +30,7 @@ mod tests;
 mod view;
 
 use ad_hoc::{run_ad_hoc_query, run_ad_hoc_search, AdHocQuery, AdHocSearch};
-use args::{Cli, CliOutputFormat, CliQueryOutputFormat, Command};
+use args::{Cli, CliOutputFormat, Command};
 use clap::Parser;
 use error::{CliError, ErrorFormat};
 use listing::{headings_json_rows, links_json_rows};
@@ -41,14 +41,22 @@ use query::{
 use search::{cli_search_scope, search_json_rows_with_options, SearchIndex, SearchOptions};
 use view::run_view_command;
 
+const STDOUT_BUFFER_BYTES: usize = 64 * 1024;
+
 pub fn run() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let error_format = ErrorFormat::from_args(&args);
     let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    match run_with_args_and_writer(args, &mut handle) {
+    // Pretty JSON issues many small writes; buffer them instead of paying a
+    // line-buffered syscall per line.
+    let mut handle = io::BufWriter::with_capacity(STDOUT_BUFFER_BYTES, stdout.lock());
+    let result = run_with_args_and_writer(args, &mut handle)
+        .and_then(|()| handle.flush().map_err(CliError::Io));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            // Partial output must reach stdout before the error is reported.
+            let _ = handle.flush();
             eprintln!("{}", error.render(error_format));
             ExitCode::from(error.exit_code())
         }
@@ -86,9 +94,10 @@ where
         }
         Command::Watch { config } => {
             let config = Config::load_from_file(config).map_err(CliError::Config)?;
-            let stderr = io::stderr();
-            let mut handle = stderr.lock();
-            run_watch_command(&config, &mut handle).map_err(CliError::Watcher)
+            // Do not hold the stderr lock: other threads (view rebuild manager)
+            // print to stderr and would block for the whole run, hanging shutdown.
+            let mut stderr = io::stderr();
+            run_watch_command(&config, &mut stderr).map_err(CliError::Watcher)
         }
         Command::Headings {
             format,
@@ -195,18 +204,9 @@ where
                 restricted_file_paths,
                 show_hidden: hidden,
             };
+            // `parse_query_presentation_spec` yields a spec exactly for presentation-json.
+            let spec = presentation_spec.as_ref();
             if !source.is_empty() {
-                let spec = match output_format {
-                    CliQueryOutputFormat::Json => None,
-                    CliQueryOutputFormat::PresentationJson => {
-                        Some(presentation_spec.as_ref().ok_or_else(|| {
-                            CliError::InvalidPresentationUsage(
-                                "--format presentation-json requires --presentation-spec-json"
-                                    .to_string(),
-                            )
-                        })?)
-                    }
-                };
                 return run_ad_hoc_query(
                     AdHocQuery {
                         query: &query,
@@ -222,8 +222,8 @@ where
                     writer,
                 );
             }
-            match output_format {
-                CliQueryOutputFormat::Json => {
+            match spec {
+                None => {
                     let response = query_response_with_restriction(
                         &query,
                         output,
@@ -234,13 +234,7 @@ where
                     )?;
                     write_json_output(writer, &response)
                 }
-                CliQueryOutputFormat::PresentationJson => {
-                    let spec = presentation_spec.as_ref().ok_or_else(|| {
-                        CliError::InvalidPresentationUsage(
-                            "--format presentation-json requires --presentation-spec-json"
-                                .to_string(),
-                        )
-                    })?;
+                Some(spec) => {
                     let response = presentation_response_with_restriction(
                         &query,
                         output,

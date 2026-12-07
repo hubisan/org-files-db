@@ -102,10 +102,15 @@ impl Region {
     /// Block whose content is raw text: nothing inside is structure.
     pub fn is_raw_block(&self) -> bool {
         self.kind == RegionKind::Block
-            && ["src", "example", "export", "comment", "verse"]
-                .iter()
-                .any(|name| self.name.eq_ignore_ascii_case(name))
+            && (hides_content(&self.name) || self.name.eq_ignore_ascii_case("verse"))
     }
+}
+
+/// Blocks whose content is no Org markup at all (`verse` keeps its objects).
+pub(super) fn hides_content(block_name: &str) -> bool {
+    ["src", "example", "export", "comment"]
+        .iter()
+        .any(|name| block_name.eq_ignore_ascii_case(name))
 }
 
 /// Where the automaton is inside a section; decides whether planning or a property
@@ -449,7 +454,16 @@ impl Scan<'_> {
             return None;
         }
         let found = (begin + 1..limit).find(|&i| match &self.lines[i].1 {
-            LineClass::BlockEnd { name: end } => self.name(i, end).to_lowercase() == key.0,
+            LineClass::BlockEnd { name: end } => {
+                let end = self.name(i, end);
+                // `key.0` is lowercased; for ASCII names that is a plain case-insensitive
+                // comparison, other names keep the Unicode lowercasing rules.
+                if end.is_ascii() {
+                    end.eq_ignore_ascii_case(&key.0)
+                } else {
+                    end.to_lowercase() == key.0
+                }
+            }
             _ => false,
         });
         if found.is_none() {
@@ -522,18 +536,22 @@ fn is_property_line(line: &str) -> bool {
 /// Keywords that Org attaches to the following element (`org-element-affiliated-keywords`
 /// and `ATTR_*`). An optional `[...]` suffix (`#+CAPTION[short]:`) is ignored.
 fn is_affiliated_key(key: &str) -> bool {
-    let key = key.split('[').next().unwrap_or(key).to_ascii_uppercase();
+    let key = key.split('[').next().unwrap_or(key);
     const AFFILIATED: [&str; 13] = [
         "CAPTION", "DATA", "HEADER", "HEADERS", "LABEL", "NAME", "PLOT", "RESNAME", "RESULT",
         "RESULTS", "SOURCE", "SRCNAME", "TBLNAME",
     ];
-    AFFILIATED.contains(&key.as_str())
-        || key.strip_prefix("ATTR_").is_some_and(|rest| {
-            !rest.is_empty()
-                && rest
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
+    AFFILIATED.iter().any(|name| key.eq_ignore_ascii_case(name))
+        || key
+            .get(.."ATTR_".len())
+            .filter(|head| head.eq_ignore_ascii_case("ATTR_"))
+            .map(|_| &key["ATTR_".len()..])
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
 }
 
 #[cfg(test)]

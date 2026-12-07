@@ -17,23 +17,7 @@ pub(super) fn planning_timestamps(
     parse_planning_fallback_entries(line)
         .into_iter()
         .map(|(role, raw_value, relative_start)| {
-            let byte_start = line_offset + relative_start;
-            let byte_end = byte_start + raw_value.len();
-            let (start_ts, end_ts, range_type) = normalize_raw_timestamp_bounds(&raw_value);
-            ParsedTimestamp {
-                role: Some(role),
-                timestamp_type: timestamp_type_from_raw(&raw_value)
-                    .unwrap_or(ParsedTimestampType::Active),
-                range_type,
-                has_time: raw_timestamp_has_explicit_time(&raw_value),
-                start_ts,
-                end_ts,
-                byte_start,
-                byte_end,
-                line_number: Some(lines.line_for(byte_start)),
-                modifiers: parse_timestamp_modifiers_from_raw(&raw_value).unwrap_or_default(),
-                raw_value,
-            }
+            timestamp_with_role(role, &raw_value, line_offset + relative_start, lines)
         })
         .collect()
 }
@@ -187,9 +171,19 @@ pub(super) fn body_timestamp(
     byte_start: usize,
     lines: &LineIndex,
 ) -> ParsedTimestamp {
+    timestamp_with_role(ParsedTimestampRole::Body, raw_value, byte_start, lines)
+}
+
+/// The timestamp with `role` for the raw value `raw_value`, which starts at `byte_start`.
+fn timestamp_with_role(
+    role: ParsedTimestampRole,
+    raw_value: &str,
+    byte_start: usize,
+    lines: &LineIndex,
+) -> ParsedTimestamp {
     let (start_ts, end_ts, range_type) = normalize_raw_timestamp_bounds(raw_value);
     ParsedTimestamp {
-        role: Some(ParsedTimestampRole::Body),
+        role: Some(role),
         timestamp_type: timestamp_type_from_raw(raw_value).unwrap_or(ParsedTimestampType::Active),
         range_type,
         has_time: raw_timestamp_has_explicit_time(raw_value),

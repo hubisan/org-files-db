@@ -9,7 +9,8 @@ use super::diagnostics::ParseDiagnostic;
 use super::link_scanner::LinkScannerConfig;
 use crate::todo_keywords::resolve_todo_keywords_from_keywords;
 
-pub trait OrgParserCore {
+/// A parser shared by the indexer's worker threads, which parse files in parallel.
+pub trait OrgParserCore: Sync {
     fn parse_document_core(
         &self,
         path: &Path,

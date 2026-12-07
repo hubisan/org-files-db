@@ -60,57 +60,68 @@ impl LinkScanner {
         config: &LinkScannerConfig,
         context: &LinkScanContext,
     ) -> Vec<ParsedLink> {
-        let enabled_protocols = normalized_protocols(&config.plain_link_protocols);
-        let bytes = content.as_bytes();
-        let mut links = Vec::new();
-        let mut offset = 0;
-        let mut line = 1;
-        let mut ignored = IgnoredRanges::new(&context.ignored_byte_ranges);
+        scan_with_protocols(
+            content,
+            &normalized_protocols(&config.plain_link_protocols),
+            context.ignored_byte_ranges.clone(),
+        )
+    }
+}
 
-        while offset < bytes.len() {
-            if let Some(range_end) = ignored.end_at(offset) {
-                line += newline_count(&bytes[offset..range_end]) as u32;
-                offset = range_end;
-                continue;
-            }
+/// `LinkScanner::scan` for callers that already hold the lowercased protocol set (see
+/// `plain_link_protocol_set`) and can hand over the ignored ranges.
+pub(super) fn scan_with_protocols(
+    content: &str,
+    enabled_protocols: &HashSet<String>,
+    ignored_byte_ranges: Vec<Range<usize>>,
+) -> Vec<ParsedLink> {
+    let bytes = content.as_bytes();
+    let mut links = Vec::new();
+    let mut offset = 0;
+    let mut line = 1;
+    let mut ignored = IgnoredRanges::new(ignored_byte_ranges);
 
-            if bytes[offset] == b'[' && bytes.get(offset + 1) == Some(&b'[') {
-                if let Some(link) =
-                    try_parse_bracket_link(content, offset, line, &enabled_protocols)
-                {
-                    offset = link.byte_end;
-                    links.push(link);
-                    continue;
-                }
-            }
+    while offset < bytes.len() {
+        if let Some(range_end) = ignored.end_at(offset) {
+            line += newline_count(&bytes[offset..range_end]) as u32;
+            offset = range_end;
+            continue;
+        }
 
-            if bytes[offset] == b'<' {
-                if let Some(link) = try_parse_angle_link(content, offset, line) {
-                    offset = link.byte_end;
-                    links.push(link);
-                    continue;
-                }
-            }
-
-            if let Some(link) = try_parse_plain_link(content, offset, line, &enabled_protocols) {
+        if bytes[offset] == b'[' && bytes.get(offset + 1) == Some(&b'[') {
+            if let Some(link) = try_parse_bracket_link(content, offset, line, enabled_protocols) {
                 offset = link.byte_end;
                 links.push(link);
                 continue;
             }
-
-            let char_len = content[offset..]
-                .chars()
-                .next()
-                .expect("offset should remain on a char boundary")
-                .len_utf8();
-            if bytes[offset] == b'\n' {
-                line += 1;
-            }
-            offset += char_len;
         }
 
-        links
+        if bytes[offset] == b'<' {
+            if let Some(link) = try_parse_angle_link(content, offset, line) {
+                offset = link.byte_end;
+                links.push(link);
+                continue;
+            }
+        }
+
+        if let Some(link) = try_parse_plain_link(content, offset, line, enabled_protocols) {
+            offset = link.byte_end;
+            links.push(link);
+            continue;
+        }
+
+        let char_len = content[offset..]
+            .chars()
+            .next()
+            .expect("offset should remain on a char boundary")
+            .len_utf8();
+        if bytes[offset] == b'\n' {
+            line += 1;
+        }
+        offset += char_len;
     }
+
+    links
 }
 
 pub fn scan_links(
@@ -126,7 +137,6 @@ pub fn scan_links(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LinkExtent {
     pub(super) end: usize,
-    pub(super) target: Range<usize>,
     /// The target with its escapes resolved.
     pub(super) logical_target: String,
     pub(super) description: Option<Range<usize>>,
@@ -137,25 +147,16 @@ pub(super) fn plain_link_protocol_set(config: &LinkScannerConfig) -> HashSet<Str
     normalized_protocols(&config.plain_link_protocols)
 }
 
-fn extent_of(link: ParsedLink) -> LinkExtent {
-    LinkExtent {
-        end: link.byte_end,
-        target: link.target_byte_start..link.target_byte_end,
-        logical_target: link.logical_target,
-        description: link
-            .description_byte_start
-            .zip(link.description_byte_end)
-            .map(|(start, end)| start..end),
-    }
-}
-
 /// The bracket link `[[target][description]]` that starts at `offset`.
-pub(super) fn bracket_link_at(
-    content: &str,
-    offset: usize,
-    enabled_protocols: &HashSet<String>,
-) -> Option<LinkExtent> {
-    try_parse_bracket_link(content, offset, 0, enabled_protocols).map(extent_of)
+pub(super) fn bracket_link_at(content: &str, offset: usize) -> Option<LinkExtent> {
+    let line_end = line_end_offset(content, offset);
+    let parsed = parse_bracket_link_ranges(content, offset, line_end)?;
+    let logical_target = decode_org_link_target(&content[parsed.target_range.clone()])?;
+    Some(LinkExtent {
+        end: parsed.byte_end,
+        logical_target,
+        description: parsed.description_range,
+    })
 }
 
 fn try_parse_bracket_link(
@@ -330,26 +331,30 @@ fn try_parse_plain_link(
     line: u32,
     enabled_protocols: &HashSet<String>,
 ) -> Option<ParsedLink> {
+    // Most offsets are no link start: reject them without looking at the rest of the line.
+    // Protocol characters never include `:` or a line break, so the protocol is the run of
+    // them from `offset` and the first `:` of the line must follow it directly.
+    let bytes = content.as_bytes();
+    if !protocol_char(bytes[offset]) {
+        return None;
+    }
     if !plain_link_has_valid_left_boundary(content, offset) {
+        return None;
+    }
+    let colon = bytes[offset..]
+        .iter()
+        .position(|byte| !protocol_char(*byte))?;
+    if bytes[offset + colon] != b':' {
         return None;
     }
 
     let line_end = line_end_offset(content, offset);
     let slice = &content[offset..line_end];
-    let colon = slice.find(':')?;
-    if colon == 0 {
-        return None;
-    }
-
     let protocol = &slice[..colon];
-    if !protocol.bytes().all(protocol_char) {
+    if !protocol_is_enabled(enabled_protocols, protocol) {
         return None;
     }
-
     let normalized = protocol.to_ascii_lowercase();
-    if !enabled_protocols.contains(&normalized) {
-        return None;
-    }
 
     let end = plain_link_candidate_end(slice, colon);
 
@@ -452,6 +457,20 @@ fn normalized_protocols(protocols: &[String]) -> HashSet<String> {
         .iter()
         .map(|protocol| protocol.to_ascii_lowercase())
         .collect()
+}
+
+/// Whether the lowercased `protocol` (ASCII protocol characters only) is in the set, without
+/// allocating for the usual short protocol.
+pub(super) fn protocol_is_enabled(enabled_protocols: &HashSet<String>, protocol: &str) -> bool {
+    const MAX_STACK_PROTOCOL: usize = 32;
+    if protocol.len() > MAX_STACK_PROTOCOL {
+        return enabled_protocols.contains(&protocol.to_ascii_lowercase());
+    }
+    let mut buffer = [0u8; MAX_STACK_PROTOCOL];
+    let lowered = &mut buffer[..protocol.len()];
+    lowered.copy_from_slice(protocol.as_bytes());
+    lowered.make_ascii_lowercase();
+    std::str::from_utf8(lowered).is_ok_and(|lowered| enabled_protocols.contains(lowered))
 }
 
 fn protocol_char(byte: u8) -> bool {
@@ -585,8 +604,7 @@ struct IgnoredRanges {
 }
 
 impl IgnoredRanges {
-    fn new(ranges: &[Range<usize>]) -> Self {
-        let mut ranges = ranges.to_vec();
+    fn new(mut ranges: Vec<Range<usize>>) -> Self {
         ranges.sort_by_key(|range| (range.start, range.end));
         Self { ranges, next: 0 }
     }

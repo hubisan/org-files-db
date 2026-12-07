@@ -164,6 +164,13 @@ pub(crate) trait WatcherBatchExecutor {
     fn transient_failure(_error: &Self::Error) -> Option<String> {
         None
     }
+
+    /// Returns true when `error` was reported after the batch was already
+    /// applied to the index, so observers must refresh even though the batch
+    /// is retried. The default assumes a failed batch changed nothing.
+    fn applied_despite_failure(_error: &Self::Error) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -287,6 +294,10 @@ where
     fn transient_failure(error: &Self::Error) -> Option<String> {
         error.is_transient().then(|| error.to_string())
     }
+
+    fn applied_despite_failure(error: &Self::Error) -> bool {
+        matches!(error, WatcherExecutionError::TransientSkips(_))
+    }
 }
 
 #[derive(Debug)]
@@ -341,6 +352,7 @@ impl WatcherExecutionController {
         self.normalizer = normalizer;
     }
 
+    #[cfg(test)]
     pub(crate) fn push_input(
         &mut self,
         input: WatcherInput,
@@ -429,13 +441,15 @@ impl WatcherExecutionController {
         (self.retry_attempts, delay)
     }
 
+    /// Requeues the active batch after a fatal failure and returns a copy of it
+    /// for error reporting. Only this rare path pays for the copy.
     pub(crate) fn finish_execution_failure(
         &mut self,
         now: Instant,
-    ) -> Result<(), WatcherControllerError> {
+    ) -> Result<NormalizedWatcherBatch, WatcherControllerError> {
         let failed = self.take_active()?;
-        self.requeue_failed_batch(failed, now);
-        Ok(())
+        self.requeue_failed_batch(failed.clone(), now);
+        Ok(failed)
     }
 
     #[cfg(test)]
