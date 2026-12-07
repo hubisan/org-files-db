@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -313,12 +315,19 @@ pub(in crate::indexer) fn plan_baseline_matches(
     if !same_persisted_file_baseline(&plan.expected_files, &current_files) {
         return Ok(false);
     }
+    // Every row was just loaded, so check the plan against memory instead of
+    // querying once per file while the write transaction holds the lock.
+    let current_by_id = current_files
+        .iter()
+        .map(|file| (file.file_id, file))
+        .collect::<HashMap<_, _>>();
+    let row_matches = |file_id: i64, record: &FileRecordInput| {
+        current_by_id
+            .get(&file_id)
+            .is_some_and(|row| snapshot_matches_file_record(row, record))
+    };
     for file in plan.unchanged.iter().chain(plan.metadata_only.iter()) {
-        if !row_matches_file_record(
-            connection,
-            file.existing_file_id,
-            &file.expected_file_record,
-        )? {
+        if !row_matches(file.existing_file_id, &file.expected_file_record) {
             return Ok(false);
         }
     }
@@ -329,25 +338,16 @@ pub(in crate::indexer) fn plan_baseline_matches(
         let Some(expected) = file.expected_file_record.as_ref() else {
             return Ok(false);
         };
-        if !row_matches_file_record(connection, file_id, expected)? {
+        if !row_matches(file_id, expected) {
             return Ok(false);
         }
     }
-    for file in &plan.deleted {
-        let found = connection
-            .query_row("SELECT 1 FROM files WHERE id = ?1", [file.file_id], |_| {
-                Ok(())
-            })
-            .optional()
-            .map_err(|source| {
-                IndexerError::Write(DbWriteError::ReadBack {
-                    operation: "apply_change_plan.deleted_baseline",
-                    source,
-                })
-            })?;
-        if found.is_none() {
-            return Ok(false);
-        }
+    if plan
+        .deleted
+        .iter()
+        .any(|file| !current_by_id.contains_key(&file.file_id))
+    {
+        return Ok(false);
     }
     Ok(true)
 }

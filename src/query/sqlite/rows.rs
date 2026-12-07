@@ -71,7 +71,7 @@ pub struct HeadingQueryRow {
     pub closed_ts: Option<i64>,
     pub archivedp: bool,
     pub footnote_section_p: bool,
-    pub all_tags_json: String,
+    pub all_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

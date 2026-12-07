@@ -7,11 +7,11 @@ use std::{
 };
 
 use chrono_tz::Tz;
-use globset::GlobBuilder;
 use serde::Deserialize;
 use toml::Value;
 
 use crate::{
+    exclusions::validate_pattern as validate_exclusion_pattern,
     parser::{
         LinkScannerConfig, ParseOptions, TodoKeyword, TodoKeywordConfig,
         DEFAULT_PLAIN_LINK_PROTOCOLS,
@@ -575,16 +575,14 @@ fn validate_exclusion_patterns(
         if pattern.starts_with("~/") {
             expand_home_directory(Path::new(pattern), home_dir)?;
         }
-        GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .backslash_escape(true)
-            .build()
-            .map_err(|source| ConfigError::InvalidExclusionPattern {
+        validate_exclusion_pattern(pattern).map_err(|source| {
+            ConfigError::InvalidExclusionPattern {
                 path: config_path.to_path_buf(),
                 field,
                 pattern: pattern.clone(),
                 message: source.to_string(),
-            })?;
+            }
+        })?;
     }
     Ok(())
 }
@@ -1760,6 +1758,32 @@ exclude = ["archive/**"]
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn rejects_exclusion_globs_that_only_fail_after_normalization() {
+        // `notes\/` is a valid raw glob, but the matcher trims the directory
+        // marker and would then compile a dangling escape.
+        let cases = [
+            ("files_exclude = ['notes\\/']\n", "files_exclude"),
+            (
+                "[[dirs]]\npath = \"notes\"\nexclude = ['notes\\/**']\n",
+                "dirs.exclude",
+            ),
+        ];
+        for (index, (body, label)) in cases.iter().enumerate() {
+            let test_dir = TestDir::new(&format!("normalized-exclusion-{index}"));
+            let config_path = test_dir.path().join("config.toml");
+            write_file(&config_path, body);
+
+            assert!(
+                matches!(
+                    Config::load_from_file(&config_path),
+                    Err(ConfigError::InvalidExclusionPattern { field, .. }) if field == *label
+                ),
+                "{body}"
+            );
+        }
     }
 
     fn raw_config(db_path: &str, files: Vec<String>, dirs: Vec<String>) -> RawConfig {

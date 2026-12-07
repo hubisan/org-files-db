@@ -25,8 +25,9 @@ pub use schema::{
 pub use writer::DbWriteError;
 pub(crate) use writer::{
     DbWriter, EffectivePropertyRecord, EffectiveTagRecord, FileRecordInput, HeadingBodyRecord,
-    HeadingRecord, HeadingTextSegmentRecord, KeywordRecord, LinkRecord, OutlinePathRecord,
-    PropertyRecord, TagRecord, TimestampRecord, TimestampRepeaterRecord, TodoKeywordRecord,
+    HeadingInserter, HeadingRecord, HeadingTextSegmentRecord, KeywordRecord, LinkRecord,
+    OutlinePathRecord, PropertyRecord, TagRecord, TimestampRecord, TimestampRepeaterRecord,
+    TodoKeywordRecord,
 };
 
 pub const DB_METADATA_BODY_TEXT_AVAILABLE_KEY: &str = "body_text_available";
@@ -76,6 +77,18 @@ pub(crate) fn open_database_with_schema(
         path: path.to_path_buf(),
         source,
     })?;
+    // Writers update many secondary indexes per file. A larger page cache
+    // keeps their B-tree pages in memory during a rebuild, and temporary
+    // tables of the scoped link resolver stay off disk.
+    connection
+        .execute_batch(
+            "PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -32768;",
+        )
+        .map_err(|source| DbError::Initialize {
+            target: target.clone(),
+            source,
+        })?;
     initialize_database(&mut connection, &target, schema)?;
     Ok(connection)
 }
@@ -93,6 +106,7 @@ pub(crate) fn open_existing_database_read_only_with_schema(
                 source,
             }
         })?;
+    connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     register_connection_functions(&connection, &target)?;
     let on_disk_version = read_schema_version(&connection).map_err(|source| DbError::Inspect {
         target: target.clone(),
@@ -130,11 +144,16 @@ pub(crate) fn open_in_memory_database_with_schema(
     Ok(connection)
 }
 
+/// Holds every statement that one indexing pass prepares with `prepare_cached`,
+/// so per-file inserts reuse compiled statements instead of cycling the cache.
+const STATEMENT_CACHE_CAPACITY: usize = 64;
+
 fn initialize_database(
     connection: &mut Connection,
     target: &str,
     schema: &SchemaDefinition,
 ) -> Result<(), DbError> {
+    connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     register_connection_functions(connection, target)?;
     connection
         .execute_batch(

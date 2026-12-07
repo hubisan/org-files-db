@@ -134,21 +134,23 @@ pub(in crate::indexer) fn index_document(
     }
 
     let level0_heading = &document.headings[0];
-    let level0_id = DbWriter::insert_level0_heading(
-        connection,
+    let mut heading_inserter = HeadingInserter::new(connection, "insert_level0_heading")?;
+    let level0_id = heading_inserter.insert_level0(
         &heading_record(file_id, None, level0_heading).map_err(db_write_invalid_input)?,
     )?;
 
-    let mut heading_ids = vec![level0_id];
-    let mut outline_rows = vec![outline_record(
+    let mut heading_ids = Vec::with_capacity(document.headings.len());
+    heading_ids.push(level0_id);
+    let mut outline_rows = Vec::with_capacity(document.headings.len());
+    outline_rows.push(outline_record(
         level0_id,
         file_id,
         None,
         0,
         outline_root_materialized_path(),
-        vec![level0_heading.title.clone()],
-    )
-    .map_err(db_write_invalid_input)?];
+        extend_breadcrumbs_json(EMPTY_BREADCRUMBS_JSON, &level0_heading.title)
+            .map_err(db_write_invalid_input)?,
+    ));
 
     let mut child_ordinals = vec![0usize; document.headings.len()];
 
@@ -157,12 +159,9 @@ pub(in crate::indexer) fn index_document(
         let parent_id = heading_ids.get(parent_index).copied().ok_or_else(|| {
             DbWriteError::InvalidInput("heading parent_index must reference an earlier heading")
         })?;
-        let heading_id =
-            DbWriter::insert_headings(
-                connection,
-                &[heading_record(file_id, Some(parent_id), heading)
-                    .map_err(db_write_invalid_input)?],
-            )?[0];
+        let heading_id = heading_inserter.insert_child(
+            &heading_record(file_id, Some(parent_id), heading).map_err(db_write_invalid_input)?,
+        )?;
 
         if heading_ids.len() != heading_index {
             return Err(DbWriteError::InvalidInput(
@@ -174,18 +173,15 @@ pub(in crate::indexer) fn index_document(
         let parent_outline = &outline_rows[parent_index];
         let sibling_ordinal = child_ordinals[parent_index] + 1;
         child_ordinals[parent_index] = sibling_ordinal;
-        outline_rows.push(
-            outline_record(
-                heading_id,
-                file_id,
-                Some(parent_id),
-                parent_outline.depth + 1,
-                outline_child_materialized_path(&parent_outline.materialized_path, sibling_ordinal),
-                extend_breadcrumbs(&parent_outline.breadcrumbs_json, &heading.title)
-                    .map_err(db_write_invalid_input)?,
-            )
-            .map_err(db_write_invalid_input)?,
-        );
+        outline_rows.push(outline_record(
+            heading_id,
+            file_id,
+            Some(parent_id),
+            parent_outline.depth + 1,
+            outline_child_materialized_path(&parent_outline.materialized_path, sibling_ordinal),
+            extend_breadcrumbs_json(&parent_outline.breadcrumbs_json, &heading.title)
+                .map_err(db_write_invalid_input)?,
+        ));
     }
 
     let keyword_rows = document
@@ -595,27 +591,42 @@ pub(in crate::indexer) fn outline_record(
     parent_id: Option<i64>,
     depth: i64,
     materialized_path: String,
-    breadcrumbs: Vec<String>,
-) -> Result<OutlinePathRecord, &'static str> {
-    Ok(OutlinePathRecord {
+    breadcrumbs_json: String,
+) -> OutlinePathRecord {
+    OutlinePathRecord {
         heading_id,
         file_id,
         parent_id,
         depth,
         materialized_path,
-        breadcrumbs_json: serde_json::to_string(&breadcrumbs)
-            .map_err(|_| "outline breadcrumb serialization failed")?,
-    })
+        breadcrumbs_json,
+    }
 }
 
-pub(in crate::indexer) fn extend_breadcrumbs(
+pub(in crate::indexer) const EMPTY_BREADCRUMBS_JSON: &str = "[]";
+
+/// Appends `title` to a compact JSON string array.
+///
+/// The result is byte-identical to serializing the parent's titles plus
+/// `title` with `serde_json::to_string`, without decoding the parent again.
+pub(in crate::indexer) fn extend_breadcrumbs_json(
     breadcrumbs_json: &str,
     title: &str,
-) -> Result<Vec<String>, &'static str> {
-    let mut breadcrumbs: Vec<String> = serde_json::from_str(breadcrumbs_json)
-        .map_err(|_| "outline breadcrumb deserialization failed")?;
-    breadcrumbs.push(title.to_string());
-    Ok(breadcrumbs)
+) -> Result<String, &'static str> {
+    let prefix = breadcrumbs_json
+        .strip_suffix(']')
+        .filter(|prefix| prefix.starts_with('['))
+        .ok_or("outline breadcrumb deserialization failed")?;
+    let title_json =
+        serde_json::to_string(title).map_err(|_| "outline breadcrumb serialization failed")?;
+    let mut extended = String::with_capacity(prefix.len() + title_json.len() + 2);
+    extended.push_str(prefix);
+    if prefix.len() > 1 {
+        extended.push(',');
+    }
+    extended.push_str(&title_json);
+    extended.push(']');
+    Ok(extended)
 }
 
 pub(in crate::indexer) fn zero_pad_path_segment(value: usize) -> String {

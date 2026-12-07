@@ -7,19 +7,19 @@
 //! title text from `inline_scanner`. The type keeps the name of the Orgize backend it once
 //! wrapped, for the public API.
 
-use std::{collections::HashSet, ops::Range, path::Path};
+use std::{borrow::Cow, collections::HashSet, ops::Range, path::Path};
 
 use super::diagnostics::ParseDiagnostic;
-use super::inline_scanner::{hides_content, normalize_title_text, scan_inline, InlineFacts};
+use super::inline_scanner::{normalize_title_text, scan_inline, InlineFacts};
 use super::line_index::LineIndex;
-use super::link_scanner::{plain_link_protocol_set, scan_links, LinkScanContext};
+use super::link_scanner::{plain_link_protocol_set, scan_with_protocols};
 use super::model::{
     OrgParserCore, ParseOptions, ParsedHeading, ParsedKeyword, ParsedLink, ParsedLinkSourceContext,
     ParsedOrgDocument, ParsedTimestampRole, TextSegment, TodoKeywordConfig,
 };
 use super::properties::{file_level_properties_from_keywords, file_level_tags_from_keywords};
 use super::structure_scanner::{
-    parsed_keywords, scan_structure, HeadingNode, KeywordLine, RegionKind, Structure,
+    hides_content, parsed_keywords, scan_structure, HeadingNode, KeywordLine, RegionKind, Structure,
 };
 use super::timestamp_raw::planning_timestamps;
 use super::title::{
@@ -62,21 +62,15 @@ impl OrgParserCore for OrgizeAdapter {
         parsed.metadata.keywords = parsed_keywords(content, &structure);
         parsed.metadata.title = combined_document_title(&parsed.metadata.keywords);
         let protocols = plain_link_protocol_set(&options.link_scanner);
-        let inline = scan_inline(
+        let mut inline = scan_inline(
             content,
             &structure,
             &lines,
             &protocols,
             &options.todo_keywords,
         );
-        let context = link_structural_context(content, &structure, &inline);
-        parsed.links = scan_links(
-            content,
-            &options.link_scanner,
-            &LinkScanContext {
-                ignored_byte_ranges: context.ignored_byte_ranges,
-            },
-        );
+        let context = link_structural_context(content, &structure, &mut inline);
+        parsed.links = scan_with_protocols(content, &protocols, context.ignored_byte_ranges);
         annotate_links_source_context(&mut parsed.links, &context.context_spans);
 
         let mut level_zero = level_zero_heading(path, content, parsed.metadata.title.as_deref());
@@ -140,9 +134,9 @@ struct HeadingSources<'a> {
 fn link_structural_context(
     content: &str,
     structure: &Structure,
-    inline: &InlineFacts,
+    inline: &mut InlineFacts,
 ) -> LinkStructuralContext {
-    let mut ignored_byte_ranges = inline.ignored_ranges.clone();
+    let mut ignored_byte_ranges = std::mem::take(&mut inline.ignored_ranges);
     let mut context_spans = Vec::new();
 
     for keyword in structure.keywords.iter().chain(&structure.affiliated) {
@@ -308,14 +302,14 @@ fn parse_heading(node: &HeadingNode, sources: &HeadingSources) -> ParsedHeading 
     let start = node.headline.start;
     let source_title = source_title_from_content_line(content, start);
     let title_raw = source_title.raw;
-    let parts = split_headline_title(&title_raw, todo_keywords);
+    let parts = split_headline_title(title_raw, todo_keywords);
     let title = normalize_title_text(&title_raw[parts.text_start..], protocols);
 
     let mut parsed = ParsedHeading::new(path, node.level as u32, title, start, node.subtree.end);
     if !title_raw.is_empty() {
         parsed.title_segments = vec![text_segment(content, lines, 0, source_title.range.start)];
     }
-    parsed.title_raw = Some(title_raw);
+    parsed.title_raw = Some(title_raw.to_string());
     parsed.todo_type = parts
         .todo_keyword
         .as_deref()
@@ -443,10 +437,15 @@ fn populate_body(
     if included_ranges.is_empty() {
         return;
     }
-    let raw = included_ranges
-        .iter()
-        .map(|(start, end)| &content[*start..*end])
-        .collect::<String>();
+    let raw: Cow<str> = match included_ranges.as_slice() {
+        [(start, end)] => Cow::Borrowed(&content[*start..*end]),
+        pieces => Cow::Owned(
+            pieces
+                .iter()
+                .map(|(start, end)| &content[*start..*end])
+                .collect::<String>(),
+        ),
+    };
     let without_leading = raw.trim_start_matches(char::is_whitespace);
     let leading_trim = raw.len() - without_leading.len();
     let trimmed = without_leading.trim_end_matches(char::is_whitespace);
@@ -471,7 +470,9 @@ fn populate_body(
         raw_start = raw_end;
     }
     parsed.body_text = Some(trimmed.to_string());
-    if content[first_start..last_end] == raw {
+    // The pieces are sorted, disjoint parts of `first_start..last_end`, so their text is that
+    // whole span exactly when no byte is missing between them.
+    if raw.len() == last_end - first_start {
         parsed.body_byte_start = Some(first_start + leading_trim);
         parsed.body_byte_end = Some(last_end - trailing_trim);
     }

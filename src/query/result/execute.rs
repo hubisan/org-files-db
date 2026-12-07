@@ -107,7 +107,7 @@ pub(in crate::query::result) fn shape_query_results_internal(
         return shape_direct_flat_results(connection, rows, includes, relation);
     }
 
-    let context = EnrichmentContext::load(connection, &rows, &includes)?;
+    let context = EnrichmentContext::load(connection, &rows, &includes, options.output_mode)?;
     let results = match (&rows, options.output_mode) {
         (QueryRows::Headings(rows), QueryOutputMode::Flat) => rows
             .iter()
@@ -226,7 +226,7 @@ pub(in crate::query::result) fn shape_direct_flat_results(
             })
             .collect::<Result<Vec<_>, QueryShapeError>>()?,
         QueryRows::Links(rows) => rows
-            .iter()
+            .into_iter()
             .map(|row| QueryResultNode::Link(Box::new(metadata.shape_link_row(row))))
             .collect(),
         QueryRows::Files(rows) => rows
@@ -256,10 +256,15 @@ pub fn shape_matched_heading_nodes(
         return Ok(Vec::new());
     }
 
-    let file_ids = load_file_ids_for_headings(connection, heading_ids)?;
+    let heading_id_set = heading_ids.iter().copied().collect::<BTreeSet<_>>();
+    let headings = load_headings(connection, "headings.id", &heading_id_set, true)?;
+    let file_ids = headings
+        .values()
+        .map(|heading| heading.file_id)
+        .collect::<BTreeSet<_>>();
     let context = EnrichmentContext {
         files: load_files(connection, &file_ids)?,
-        headings: load_headings_for_files(connection, &file_ids)?,
+        headings,
         properties: HashMap::new(),
         effective_properties: HashMap::new(),
         keywords: HashMap::new(),

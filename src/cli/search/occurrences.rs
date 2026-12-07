@@ -5,7 +5,7 @@
 //! indexed title or body are then mapped to source positions through
 //! `heading_text_segments`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -58,10 +58,15 @@ pub(crate) fn load_occurrences(
     expression: &str,
     heading_ids: &[i64],
 ) -> rusqlite::Result<HashMap<i64, Vec<SearchOccurrence>>> {
+    let mut result = HashMap::with_capacity(heading_ids.len());
+    if heading_ids.is_empty() {
+        return Ok(result);
+    }
+    let requested = heading_ids.iter().copied().collect::<HashSet<_>>();
     let mut highlight = connection.prepare(&format!(
-        "SELECT highlight({table}, 0, ?2, ?3), highlight({table}, 1, ?2, ?3)
+        "SELECT rowid, highlight({table}, 0, ?2, ?3), highlight({table}, 1, ?2, ?3)
          FROM {table}
-         WHERE {table} MATCH ?1 AND rowid = ?4"
+         WHERE {table} MATCH ?1"
     ))?;
     let mut segments = connection.prepare(
         "SELECT field, text_start, byte_start, line, column_number
@@ -69,30 +74,17 @@ pub(crate) fn load_occurrences(
          WHERE heading_id = ?1
          ORDER BY field, text_start",
     )?;
-    let mut result = HashMap::with_capacity(heading_ids.len());
-    for &heading_id in heading_ids {
-        let marked = highlight
-            .query_row(
-                params![expression, OPEN_MARKER, CLOSE_MARKER, heading_id],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                    ))
-                },
-            )
-            .map(Some)
-            .or_else(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
-        let Some((title, body)) = marked else {
-            result.insert(heading_id, Vec::new());
+    let mut rows = highlight.query(params![expression, OPEN_MARKER, CLOSE_MARKER])?;
+    while let Some(row) = rows.next()? {
+        let heading_id = row.get::<_, i64>(0)?;
+        if !requested.contains(&heading_id) {
             continue;
-        };
+        }
+        let title = row.get::<_, Option<String>>(1)?;
+        let body = row.get::<_, Option<String>>(2)?;
         let mut title_segments = Vec::new();
         let mut body_segments = Vec::new();
-        let rows = segments.query_map([heading_id], |row| {
+        let segment_rows = segments.query_map([heading_id], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 Segment {
@@ -103,8 +95,8 @@ pub(crate) fn load_occurrences(
                 },
             ))
         })?;
-        for row in rows {
-            let (field, segment) = row?;
+        for segment_row in segment_rows {
+            let (field, segment) = segment_row?;
             if field == 0 {
                 title_segments.push(segment);
             } else {
@@ -123,6 +115,9 @@ pub(crate) fn load_occurrences(
             occurrences.extend(occurrences_in(OccurrenceField::Body, &body, &body_segments));
         }
         result.insert(heading_id, occurrences);
+    }
+    for &heading_id in heading_ids {
+        result.entry(heading_id).or_default();
     }
     Ok(result)
 }

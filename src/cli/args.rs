@@ -17,7 +17,6 @@ pub(super) struct Cli {
         default_value = "text",
         help = "Write errors to stderr as text (default) or as one JSON line"
     )]
-    #[allow(dead_code)] // read early from raw argv by `ErrorFormat::from_args`
     pub(super) error_format: CliErrorFormat,
     #[command(subcommand)]
     pub(super) command: Command,

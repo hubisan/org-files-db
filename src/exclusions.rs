@@ -6,7 +6,8 @@ use crate::config::{ConfiguredDir, DiscoveryConfig};
 
 /// Compiled exclusion rules over logical discovery paths.
 ///
-/// The configuration loader validates every pattern before this type is built.
+/// The configuration loader validates every pattern with [`validate_pattern`]
+/// before this type is built, so construction cannot fail.
 #[derive(Debug)]
 pub(crate) struct ExclusionMatcher {
     rules: Vec<ScopedGlob>,
@@ -40,7 +41,10 @@ impl ExclusionMatcher {
         Self {
             rules: patterns
                 .iter()
-                .map(|pattern| ScopedGlob::new(pattern, relative_base, home_dir))
+                .map(|pattern| {
+                    ScopedGlob::new(pattern, relative_base, home_dir)
+                        .expect("config validates exclusion globs")
+                })
                 .collect(),
         }
     }
@@ -74,8 +78,22 @@ impl ExclusionMatcher {
     }
 }
 
+/// Checks that `pattern` compiles exactly as the matcher will compile it,
+/// including the directory-suffix and home-prefix rewrites.
+///
+/// The raw pattern is checked first, so a pattern that is invalid as written
+/// reports the glob as the user wrote it.
+pub(crate) fn validate_pattern(pattern: &str) -> Result<(), globset::Error> {
+    compile(pattern)?;
+    ScopedGlob::new(pattern, Path::new(""), None).map(drop)
+}
+
 impl ScopedGlob {
-    fn new(pattern: &str, relative_base: &Path, home_dir: Option<&Path>) -> Self {
+    fn new(
+        pattern: &str,
+        relative_base: &Path,
+        home_dir: Option<&Path>,
+    ) -> Result<Self, globset::Error> {
         let directory_only = pattern.ends_with('/') && !pattern.ends_with("/**");
         let pattern = if directory_only {
             pattern.trim_end_matches('/')
@@ -89,16 +107,19 @@ impl ScopedGlob {
         } else {
             (Some(relative_base.to_path_buf()), pattern)
         };
-        let file_matcher = (!directory_only).then(|| compile(pattern));
-        let directory_matcher = pattern
+        let file_matcher = (!directory_only).then(|| compile(pattern)).transpose()?;
+        let directory_matcher = match pattern
             .strip_suffix("/**")
             .filter(|prefix| !prefix.is_empty())
-            .map(compile);
-        Self {
+        {
+            Some(prefix) => compile(prefix)?,
+            None => compile(pattern)?,
+        };
+        Ok(Self {
             base,
             file_matcher,
-            directory_matcher: directory_matcher.or_else(|| Some(compile(pattern))),
-        }
+            directory_matcher: Some(directory_matcher),
+        })
     }
 
     fn candidate<'a>(&self, path: &'a Path) -> Option<&'a Path> {
@@ -124,18 +145,17 @@ impl ScopedGlob {
     }
 }
 
-fn compile(pattern: &str) -> GlobMatcher {
+fn compile(pattern: &str) -> Result<GlobMatcher, globset::Error> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .backslash_escape(true)
         .build()
-        .expect("config validates exclusion globs")
-        .compile_matcher()
+        .map(|glob| glob.compile_matcher())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ExclusionMatcher;
+    use super::{validate_pattern, ExclusionMatcher};
     use std::path::Path;
 
     #[test]
@@ -155,6 +175,35 @@ mod tests {
 
         let nested_tree = ExclusionMatcher::new(&["**/archive/**".to_string()], base, None);
         assert!(nested_tree.matches_directory(Path::new("/tmp/root/nested/archive")));
+    }
+
+    #[test]
+    fn validation_rejects_patterns_that_only_fail_after_the_rewrite() {
+        // The raw pattern is a valid glob, but dropping the directory marker
+        // leaves a dangling escape.
+        assert!(globset::GlobBuilder::new("notes\\/")
+            .literal_separator(true)
+            .backslash_escape(true)
+            .build()
+            .is_ok());
+        assert!(validate_pattern("notes\\/").is_err());
+        assert!(validate_pattern("notes\\/**").is_err());
+        assert!(validate_pattern("archive/").is_ok());
+        assert!(validate_pattern("**/archive/**").is_ok());
+        assert!(validate_pattern("[").is_err());
+    }
+
+    #[test]
+    fn validation_errors_name_the_pattern_as_written() {
+        for pattern in ["[/", "~/[abc"] {
+            let message = validate_pattern(pattern)
+                .expect_err("pattern should be invalid")
+                .to_string();
+            assert!(
+                message.contains(&format!("'{pattern}'")),
+                "{pattern}: {message}"
+            );
+        }
     }
 
     #[test]

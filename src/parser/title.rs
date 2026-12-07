@@ -86,8 +86,8 @@ pub(super) fn todo_type_for_keyword(
     }
 }
 
-pub(super) struct SourceHeadlineTitle {
-    pub(super) raw: String,
+pub(super) struct SourceHeadlineTitle<'a> {
+    pub(super) raw: &'a str,
     pub(super) range: Range<usize>,
 }
 
@@ -101,7 +101,10 @@ fn headline_line(content: &str, start: usize) -> (usize, &str) {
     (line_start, line.strip_suffix('\r').unwrap_or(line))
 }
 
-pub(super) fn source_title_from_content_line(content: &str, start: usize) -> SourceHeadlineTitle {
+pub(super) fn source_title_from_content_line(
+    content: &str,
+    start: usize,
+) -> SourceHeadlineTitle<'_> {
     let (line_start, line) = headline_line(content, start);
     let without_stars = line
         .trim_start_matches('*')
@@ -112,7 +115,7 @@ pub(super) fn source_title_from_content_line(content: &str, start: usize) -> Sou
         + (line.len() - without_stars.len())
         + (without_tags.len() - without_tags.trim_start_matches(is_org_blank).len());
     SourceHeadlineTitle {
-        raw: raw.to_string(),
+        raw,
         range: raw_start..raw_start + raw.len(),
     }
 }

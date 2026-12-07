@@ -32,7 +32,8 @@ pub fn lines(content: &str) -> impl Iterator<Item = Line> + '_ {
         if start >= bytes.len() {
             return None;
         }
-        let (mut end, next) = match bytes[start..].iter().position(|byte| *byte == b'\n') {
+        // `start` is 0 or follows a `\n`, so it is on a char boundary.
+        let (mut end, next) = match content[start..].find('\n') {
             Some(offset) => (start + offset, start + offset + 1),
             None => (bytes.len(), bytes.len()),
         };

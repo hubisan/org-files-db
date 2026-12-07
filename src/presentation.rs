@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::HashMap, error::Error, fmt, path::Path};
+use std::{cmp::Ordering, collections::HashMap, error::Error, fmt, path::Path, sync::LazyLock};
 
 use rayon::prelude::*;
 use serde::{
@@ -620,8 +620,8 @@ impl PresentationSpec {
             .definition()
             .options
             .outline_path
-            .then(PresentationOutlinePathSpec::default);
-        extract_registered_value(column, result, row_context, outline_path.as_ref())
+            .then(|| &*DEFAULT_OUTLINE_PATH_SPEC);
+        extract_registered_value(column, result, row_context, outline_path)
     }
 
     pub fn sort_rows(
@@ -784,7 +784,8 @@ impl PresentationSpec {
                             column.name.as_str()
                         ))
                     })?;
-                let search_text = extracted.search_text();
+                let PresentationExtractedValue { value, role } = extracted;
+                let search_text = value.into_text();
                 // Until layout finishes, a non-empty `display_text` is the shortened source.
                 let display_text = column.depth_display_text(&search_text).unwrap_or_default();
                 let shown = if display_text.is_empty() {
@@ -797,7 +798,7 @@ impl PresentationSpec {
                 cells.push(PresentationCell {
                     search_text,
                     display_text,
-                    role: extracted.role,
+                    role,
                 });
             }
 
@@ -839,7 +840,8 @@ impl PresentationSpec {
                                 column.name.as_str()
                             ))
                         })?;
-                    let search_text = extracted.search_text();
+                    let PresentationExtractedValue { value, role } = extracted;
+                    let search_text = value.into_text();
                     let display_text = column.depth_display_text(&search_text).unwrap_or_default();
                     let shown = if display_text.is_empty() {
                         &search_text
@@ -850,7 +852,7 @@ impl PresentationSpec {
                     cells.push(PresentationCell {
                         search_text,
                         display_text,
-                        role: extracted.role,
+                        role,
                     });
                 }
 
@@ -1172,13 +1174,12 @@ impl PresentationColumnSpec {
         result: &QueryResultNode,
         row_context: Option<&PresentationRowContext>,
     ) -> Result<PresentationExtractedValue, PresentationValueError> {
-        let outline_path = self
-            .name
-            .definition()
-            .options
-            .outline_path
-            .then(|| self.outline_path.clone().unwrap_or_default());
-        extract_registered_value(self.name, result, row_context, outline_path.as_ref())
+        let outline_path = self.name.definition().options.outline_path.then(|| {
+            self.outline_path
+                .as_ref()
+                .unwrap_or(&DEFAULT_OUTLINE_PATH_SPEC)
+        });
+        extract_registered_value(self.name, result, row_context, outline_path)
     }
 
     /// Extracts the value shown in a cell. Unlike `extract_value`, which also feeds sorting,
@@ -1617,6 +1618,14 @@ impl PresentationValue {
         }
     }
 
+    /// Like `to_text`, but reuses the owned text instead of copying it.
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Text(value) => value,
+            other => other.to_text(),
+        }
+    }
+
     fn compare_present(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Text(left), Self::Text(right)) => left.cmp(right),
@@ -1860,18 +1869,17 @@ fn fit_cell_text(
     truncation: Option<&PresentationTruncationSpec>,
 ) -> String {
     let value_width = presentation_text_width(value);
-    let mut display = if value_width > width {
-        let default_truncation = PresentationTruncationSpec::default();
-        let truncation = truncation.unwrap_or(&default_truncation);
-        truncate_text(value, width, truncation)
-    } else {
-        value.to_string()
-    };
-
-    let display_width = presentation_text_width(&display);
-    if display_width < width {
-        display.push_str(&" ".repeat(width - display_width));
+    if value_width > width {
+        let truncated = truncate_text(value, width, truncation.unwrap_or(&DEFAULT_TRUNCATION_SPEC));
+        // Truncation always fills exactly `width` characters, so no padding follows.
+        debug_assert_eq!(presentation_text_width(&truncated), width);
+        return truncated;
     }
+
+    let padding = width - value_width;
+    let mut display = String::with_capacity(value.len() + padding);
+    display.push_str(value);
+    display.extend(std::iter::repeat_n(' ', padding));
     display
 }
 
@@ -2603,6 +2611,11 @@ impl Default for PresentationOutlinePathSpec {
         }
     }
 }
+
+static DEFAULT_OUTLINE_PATH_SPEC: LazyLock<PresentationOutlinePathSpec> =
+    LazyLock::new(PresentationOutlinePathSpec::default);
+static DEFAULT_TRUNCATION_SPEC: LazyLock<PresentationTruncationSpec> =
+    LazyLock::new(PresentationTruncationSpec::default);
 
 fn default_truncation_marker() -> String {
     DEFAULT_TRUNCATION_MARKER.to_string()
@@ -3954,6 +3967,25 @@ mod tests {
         assert_eq!(cells[1].display_text, "ab…gh");
         assert_eq!(cells[2].display_text, "abcd…");
         assert!(cells.iter().all(|cell| cell.search_text == "abcdefgh"));
+    }
+
+    #[test]
+    fn into_text_matches_to_text_for_every_value_kind() {
+        let values = [
+            PresentationValue::Missing,
+            PresentationValue::Text("Task".to_string()),
+            PresentationValue::Integer(-7),
+            PresentationValue::TextList(vec!["a".to_string(), "b".to_string()]),
+            PresentationValue::Outline(super::PresentationOutlineValue {
+                components: vec!["x".to_string(), "y".to_string()],
+                separator: "/".to_string(),
+            }),
+        ];
+
+        for value in values {
+            let expected = value.to_text();
+            assert_eq!(value.into_text(), expected);
+        }
     }
 
     #[test]

@@ -71,14 +71,7 @@ pub(in crate::query::result) fn validate_outline_path_compiled_relation(
         let (heading_id, breadcrumbs_json) = row.map_err(|source| {
             QueryShapeError::database("validate_outline_path_relation.collect", source)
         })?;
-        let breadcrumbs_json = breadcrumbs_json.ok_or_else(|| {
-            QueryShapeError::missing(format!(
-                "missing outline_path row for stored heading id {heading_id}"
-            ))
-        })?;
-        let _: Vec<String> = serde_json::from_str(&breadcrumbs_json).map_err(|source| {
-            QueryShapeError::invalid_json("breadcrumbs_json", heading_id, source)
-        })?;
+        validate_outline_json(heading_id, breadcrumbs_json)?;
     }
     Ok(())
 }
@@ -447,9 +440,7 @@ pub(in crate::query::result) fn validate_outline_path_rows(
             let (heading_id, breadcrumbs_json) = row.map_err(|source| {
                 QueryShapeError::database("validate_outline_path_rows.collect", source)
             })?;
-            let _: Vec<String> = serde_json::from_str(&breadcrumbs_json).map_err(|source| {
-                QueryShapeError::invalid_json("breadcrumbs_json", heading_id, source)
-            })?;
+            validate_outline_json(heading_id, Some(breadcrumbs_json))?;
             found.insert(heading_id);
         }
 

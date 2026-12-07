@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params_from_iter, Connection};
 use serde::Serialize;
 
-use super::sql_support::id_chunk_capacity;
+use super::sql_support::{id_chunk_capacity, tags_in_position_order};
 use super::sqlite::{
     cleanup_temporary_matched_relation, execute_sqlite_query_with_relation, file_relation_columns,
     heading_relation_columns, HeadingQueryMatch, MatchedSqlRelation,

@@ -338,38 +338,13 @@ pub(in crate::indexer) fn same_persisted_file_baseline(
         })
 }
 
-pub(in crate::indexer) fn row_matches_file_record(
-    connection: &Connection,
-    file_id: i64,
+pub(in crate::indexer) fn snapshot_matches_file_record(
+    row: &PersistedFileSnapshot,
     record: &FileRecordInput,
-) -> Result<bool, IndexerError> {
-    let expected_path = display_path(&record.path);
-    let found = connection
-        .query_row(
-            "SELECT path, identity, mtime_ns, size, content_hash FROM files WHERE id = ?1",
-            [file_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<Vec<u8>>>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|source| {
-            IndexerError::Write(DbWriteError::ReadBack {
-                operation: "apply_change_plan.file_baseline",
-                source,
-            })
-        })?;
-    Ok(found.is_some_and(|(path, identity, mtime, size, hash)| {
-        path == expected_path
-            && identity == record.identity
-            && mtime == record.mtime_ns
-            && size == record.size
-            && hash == record.content_hash
-    }))
+) -> bool {
+    row.path == display_path(&record.path)
+        && row.identity.as_ref().map(FileIdentity::as_bytes) == record.identity.as_deref()
+        && row.mtime_ns == record.mtime_ns
+        && row.size == record.size
+        && row.content_hash == record.content_hash
 }

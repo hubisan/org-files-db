@@ -7,8 +7,7 @@ pub(in crate::query::result) fn insert_heading_outline(
     context: &EnrichmentContext,
     includes: &[QueryInclude],
 ) -> Result<(), QueryShapeError> {
-    let parent = ensure_heading_outline_path(file_node, heading_chain, context, includes)?;
-    parent.matched = true;
+    let parent = ensure_heading_outline_path(file_node, heading_chain, context)?;
     *parent = context.shape_heading_node(matched_heading_id, true, includes, true)?;
     Ok(())
 }
@@ -17,7 +16,6 @@ pub(in crate::query::result) fn ensure_heading_outline_path<'a>(
     file_node: &'a mut FileResultNode,
     heading_chain: &[i64],
     context: &EnrichmentContext,
-    _includes: &[QueryInclude],
 ) -> Result<&'a mut HeadingResultNode, QueryShapeError> {
     let file_node_id = file_node.id;
     let children = file_node.children.as_mut().ok_or_else(|| {

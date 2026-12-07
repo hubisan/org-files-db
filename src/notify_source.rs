@@ -54,8 +54,9 @@ impl NotifyWatchMode {
 
 #[derive(Debug, Clone)]
 struct NotifyFilesystemSnapshot {
+    /// Parsed once per capture; every guard looks its mount up here.
     #[cfg(target_os = "linux")]
-    mount_table: Vec<u8>,
+    mounts: Vec<LinuxMountIdentity>,
 }
 
 impl NotifyFilesystemSnapshot {
@@ -69,7 +70,9 @@ impl NotifyFilesystemSnapshot {
                     source,
                 }
             })?;
-            Ok(Self { mount_table })
+            Ok(Self {
+                mounts: parse_linux_mounts(&mount_table),
+            })
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -99,15 +102,15 @@ impl NotifyFilesystemSnapshot {
         Ok(NotifyFilesystemGuard {
             device: metadata.dev(),
             #[cfg(target_os = "linux")]
-            mount: parse_linux_mount_identity(&self.mount_table, &canonical_path).ok_or_else(
-                || NotifyWatcherError::InspectMountTable {
+            mount: find_linux_mount_identity(&self.mounts, &canonical_path).ok_or_else(|| {
+                NotifyWatcherError::InspectMountTable {
                     path: canonical_path,
                     source: io::Error::new(
                         io::ErrorKind::NotFound,
                         "no containing mount was found in /proc/self/mountinfo",
                     ),
-                },
-            )?,
+                }
+            })?,
         })
     }
 }
@@ -779,12 +782,24 @@ fn register_watch_targets(
 }
 
 #[cfg(target_os = "linux")]
-fn parse_linux_mount_identity(content: &[u8], path: &Path) -> Option<LinuxMountIdentity> {
+fn parse_linux_mounts(content: &[u8]) -> Vec<LinuxMountIdentity> {
     content
         .split(|byte| *byte == b'\n')
         .filter_map(parse_linux_mount_line)
+        .collect()
+}
+
+/// Returns the deepest mount containing `path`.
+#[cfg(target_os = "linux")]
+fn find_linux_mount_identity(
+    mounts: &[LinuxMountIdentity],
+    path: &Path,
+) -> Option<LinuxMountIdentity> {
+    mounts
+        .iter()
         .filter(|identity| path.starts_with(&identity.mount_point))
         .max_by_key(|identity| identity.mount_point.components().count())
+        .cloned()
 }
 
 #[cfg(target_os = "linux")]
@@ -1522,8 +1537,10 @@ mod tests {
         let content = b"10 1 8:1 / / rw - ext4 /dev/root rw\n11 10 8:2 /sub\\040root /tmp/mounted\\040notes rw - ext4 /dev/data rw\n";
         let path = Path::new("/tmp/mounted notes/project");
 
+        let mounts = super::parse_linux_mounts(content);
+        assert_eq!(mounts.len(), 2);
         let identity =
-            super::parse_linux_mount_identity(content, path).expect("deepest mount should parse");
+            super::find_linux_mount_identity(&mounts, path).expect("deepest mount should be found");
 
         assert_eq!(identity.mount_id, 11);
         assert_eq!(identity.major_minor, b"8:2");

@@ -325,6 +325,7 @@ mod tests {
     use crate::test_support::TestDir;
     use crate::{
         config::{Config, ConfiguredDir},
+        indexer::SkippedSource,
         notify_source::{NotifySourceMessage, NotifyWatcherError},
         watcher::{
             NormalizedWatcherBatch, WatcherBatchExecutor, WatcherExecutionError, WatcherInput,
@@ -398,6 +399,36 @@ mod tests {
                 ));
             }
             Ok(())
+        }
+    }
+
+    /// Reports a transient skip for the second batch even though it was applied.
+    #[derive(Default)]
+    struct SkippingExecutor {
+        batches: usize,
+    }
+
+    impl WatcherBatchExecutor for SkippingExecutor {
+        type Error = WatcherExecutionError;
+
+        fn execute(&mut self, _batch: NormalizedWatcherBatch) -> Result<(), Self::Error> {
+            self.batches += 1;
+            if self.batches == 2 {
+                return Err(WatcherExecutionError::TransientSkips(vec![SkippedSource {
+                    path: PathBuf::from("unstable.org"),
+                    cause: "unstable snapshot".to_string(),
+                    transient: true,
+                }]));
+            }
+            Ok(())
+        }
+
+        fn transient_failure(error: &Self::Error) -> Option<String> {
+            error.is_transient().then(|| error.to_string())
+        }
+
+        fn applied_despite_failure(error: &Self::Error) -> bool {
+            matches!(error, WatcherExecutionError::TransientSkips(_))
         }
     }
 
@@ -573,6 +604,44 @@ mod tests {
             NormalizedWatcherBatch::Candidates(_)
         ));
         assert!(clock.waits.is_empty());
+    }
+
+    #[test]
+    fn batch_applied_with_transient_skips_still_refreshes_views() {
+        let test_dir = TestDir::new("transient-skips-refresh");
+        let config = config(&test_dir);
+        let (source, queue) = TestSource::new(test_dir.path.clone());
+        let started = Instant::now();
+        let mut executor = SkippingExecutor::default();
+        let mut runtime = WatcherRuntime::start_registered(source, &config, started, &mut executor)
+            .expect("runtime should start");
+        queue
+            .borrow_mut()
+            .push_back(NotifySourceMessage::Input(WatcherInput::Paths {
+                kind: WatcherPathEventKind::Modify,
+                paths: vec![test_dir.path.join("note.org")],
+            }));
+        let mut clock = TestClock::new(started);
+        let mut stderr = Vec::new();
+        let refresh = CountingViewRebuildRefresh::default();
+
+        // Shutdown starts after the skipped batch ran and was requeued with
+        // backoff, so only that application can have requested a refresh
+        // before the shutdown flush retries it.
+        drive_watcher_loop(
+            &mut runtime,
+            &mut executor,
+            &TestShutdown::after_checks(20),
+            &mut clock,
+            &mut stderr,
+            &refresh,
+        )
+        .expect("loop should stop on shutdown");
+
+        let stderr = String::from_utf8(stderr).expect("stderr should be utf-8");
+        assert!(stderr.contains("unstable snapshot"), "{stderr}");
+        assert_eq!(executor.batches, 3);
+        assert_eq!(refresh.requests.get(), 2);
     }
 
     #[test]
