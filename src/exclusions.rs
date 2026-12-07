@@ -80,7 +80,11 @@ impl ExclusionMatcher {
 
 /// Checks that `pattern` compiles exactly as the matcher will compile it,
 /// including the directory-suffix and home-prefix rewrites.
+///
+/// The raw pattern is checked first, so a pattern that is invalid as written
+/// reports the glob as the user wrote it.
 pub(crate) fn validate_pattern(pattern: &str) -> Result<(), globset::Error> {
+    compile(pattern)?;
     ScopedGlob::new(pattern, Path::new(""), None).map(drop)
 }
 
@@ -187,6 +191,19 @@ mod tests {
         assert!(validate_pattern("archive/").is_ok());
         assert!(validate_pattern("**/archive/**").is_ok());
         assert!(validate_pattern("[").is_err());
+    }
+
+    #[test]
+    fn validation_errors_name_the_pattern_as_written() {
+        for pattern in ["[/", "~/[abc"] {
+            let message = validate_pattern(pattern)
+                .expect_err("pattern should be invalid")
+                .to_string();
+            assert!(
+                message.contains(&format!("'{pattern}'")),
+                "{pattern}: {message}"
+            );
+        }
     }
 
     #[test]

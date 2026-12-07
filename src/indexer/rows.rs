@@ -134,7 +134,7 @@ pub(in crate::indexer) fn index_document(
     }
 
     let level0_heading = &document.headings[0];
-    let mut heading_inserter = HeadingInserter::new(connection, "insert_headings")?;
+    let mut heading_inserter = HeadingInserter::new(connection, "insert_level0_heading")?;
     let level0_id = heading_inserter.insert_level0(
         &heading_record(file_id, None, level0_heading).map_err(db_write_invalid_input)?,
     )?;
