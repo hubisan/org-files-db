@@ -20,7 +20,8 @@ Rust CLI that indexes Org files into SQLite and answers queries over them.
 - Chat in the user's language. Write all repository content in English.
 - Org files (docs, changelog): bold `*bold*`, code `~name~`, lists `-`, no manual line
   breaks. Prefix source-block lines starting with `*` or `#+` with a comma.
-- Small, focused changes; no unrelated refactors. Do not change dependencies unless asked.
+- Small, focused changes; no unrelated refactors. Add or change dependencies (crates,
+  features) only when the task needs it, and name each change in the PR.
 - Never touch secrets, `.env`, production configs or credentials.
 - Branches: `<type>/<slug>` with `feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `ci`,
   `chore`, unless the session prescribes a branch. Commits: Conventional Commits, English.
