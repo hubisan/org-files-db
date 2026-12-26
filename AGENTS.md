@@ -37,6 +37,9 @@ Rust CLI that indexes Org files into SQLite and answers queries over them.
 - Update docs in the same change: CLI -> `docs/cli.org`, config -> `docs/config.org`,
   parser/indexing -> the relevant file in `docs/`, README when claims go stale,
   `CHANGELOG.org` for user-visible changes.
+- Every user-visible change raises the version in `Cargo.toml` and `Cargo.lock`: the minor
+  version for additions and changes, the patch version for fixes only. Its `CHANGELOG.org`
+  entries go under a heading `* X.Y.Z - YYYY-MM-DD` for that version.
 
 ## Parser validation
 
