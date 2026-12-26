@@ -168,6 +168,8 @@ The watcher treats filesystem notifications as hints. Event kinds do not select 
 
 Normal file events contribute candidate paths. Directory topology changes and backend uncertainty request full configured-source reconciliation.
 
+A candidate batch also plans every Org file outside the batch whose modification time or size differs from its row, or that has no row. Its event may still be pending, or an earlier run skipped it. Without this, one such file would make every batch stale, even a batch with only a changed PDF.
+
 Incomplete rename information, overflow, dropped events, and rescan requests also request full reconciliation.
 
 Candidate paths pass through the current source-universe rules. Unrelated paths and normal SQLite sidecar activity are ignored.
@@ -191,10 +193,11 @@ The runtime classifies execution errors. Transient errors requeue the batch and 
 - SQLite ~BUSY~ and ~LOCKED~
 - an IO ~NotFound~ or ~Interrupted~ failure for a file that vanished or was interrupted while it was indexed
 - an unstable file snapshot
+- a stale plan; the retry builds a new plan from the current files and index
 
 Retries use exponential backoff: 1 s, doubling, capped at 30 s, without a retry limit. New input merges into the pending batch but does not shorten the backoff. Each retry writes the attempt, the delay and the cause to stderr. A successful execution resets the backoff. During shutdown the pending batch is attempted once without waiting; a transient failure then ends the watcher.
 
-All other errors stay fatal. This includes an unavailable or replaced watch root, discovery and source-root errors, stale or rejected plans, and all other database and parse-setup errors. The runtime terminates before any deletion caused by an unavailable root.
+All other errors stay fatal. This includes an unavailable or replaced watch root, discovery and source-root errors, a required full rebuild, and all other database and parse-setup errors. The runtime terminates before any deletion caused by an unavailable root.
 
 Shutdown stops new event intake and flushes work that the controller already accepted.
 
