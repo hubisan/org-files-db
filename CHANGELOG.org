@@ -2,7 +2,7 @@
 
 This file records completed changes.
 
-* Unreleased
+* 0.2.0 - 2026-12-26
 
 - =CHANGED= Indexing, ad-hoc and query commands are faster, with unchanged output. ~rebuild~ and ~query --source~ read, hash and parse files in parallel, and incremental change planning parses changed files in parallel; file ids, diagnostics and plans keep their order. The DB writer compiles the heading insert once per file instead of once per heading and caches the other insert statements across files (rusqlite's ~cache~ feature is now enabled); writing connections use a 32 MiB page cache and in-memory temporary tables. The parser no longer rescans the rest of the line at each word for plain links and allocates less per heading and link. Discovery deduplicates source and directory mappings in constant time instead of quadratically. Watcher applies check the plan against the loaded file rows instead of one query per file inside the write transaction. ~search --occurrences~ runs one full-text query instead of one per hit, ~search~ loads only the matched headings, flat ~links~ results skip tag and unused include loading, and standard output is buffered. On a generated 3,000-file, 108,000-heading corpus (release build, 4 cores) ~rebuild~ drops from about 12.4 s to about 8.6 s, ~query --source~ from about 8.1 s to about 5.3 s, ~query --json '(links)'~ with ~--include path,source,target~ from about 4.1 s to about 1.6 s and ~search --occurrences~ from about 4.9 s to about 1.8 s.
 - =FIXED= The watcher no longer stops with ~the indexing plan became stale~ when an Org file changes while another file, such as an exported PDF, is processed, or while an invalid Org file is skipped. A candidate batch now also picks up Org files outside the batch that differ from the index, and a plan that still becomes stale is retried with backoff.
@@ -156,7 +156,7 @@ This file records completed changes.
 - Write for users, not developers.
 - Do not include unfinished work.
 - Do not include internal refactorings unless they affect users.
-- Add newest entries at the top of the =Unreleased= section.
+- Add entries under a heading for the version that the change raises to, newest at the top.
 - Use uppercase entry types:
   - =ADDED=
   - =CHANGED=
@@ -167,8 +167,8 @@ This file records completed changes.
 
 ** Releases
 
-When creating a release:
-- move entries from =Unreleased= into a version section
+When a change raises the version:
+- add a new version section above the previous one
 - keep the same bullet format
 - use the following heading format:
   #+begin_src org
