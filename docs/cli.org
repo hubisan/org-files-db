@@ -163,8 +163,9 @@ These failures are transient. The watcher keeps running and requeues the batch w
 - SQLite ~BUSY~ or ~LOCKED~ (another process holds the database)
 - a file that vanished or whose read was interrupted while it was indexed
 - a file that kept changing while it was read
+- an indexing plan that became stale because files or the index changed before it was applied
 
-Every other failure stops the watcher with exit code ~1~. This includes an unavailable or replaced watch root (it stops before any deletion), a watch backend or source failure, a stale or rejected indexing plan, a required full rebuild, a source-root identity change and other database errors. Pending work is flushed once on shutdown; a transient failure at that point also ends the watcher.
+Every other failure stops the watcher with exit code ~1~. This includes an unavailable or replaced watch root (it stops before any deletion), a watch backend or source failure, a required full rebuild, a source-root identity change and other database errors. Pending work is flushed once on shutdown; a transient failure at that point also ends the watcher.
 
 ** Shutdown
 

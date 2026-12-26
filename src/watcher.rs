@@ -184,12 +184,14 @@ pub(crate) enum WatcherExecutionError {
 
 impl WatcherExecutionError {
     /// Transient failures are requeued with backoff. Everything else,
-    /// including unavailable watch roots, stale plans and rejected plans,
+    /// including unavailable watch roots and required full rebuilds,
     /// terminates the watcher.
     pub(crate) fn is_transient(&self) -> bool {
         match self {
             Self::Indexer(error) => error.is_transient(),
-            Self::Rejected(_) => false,
+            // A retry builds a new plan from the current files and index.
+            Self::Rejected(ChangeApplicationRejection::Stale) => true,
+            Self::Rejected(ChangeApplicationRejection::FullRebuildRequired) => false,
             Self::TransientSkips(_) => true,
         }
     }
@@ -522,8 +524,8 @@ mod tests {
     use super::{
         IndexerWatcherExecutor, NormalizedWatcherBatch, WatcherBatchExecutor,
         WatcherBatchNormalizer, WatcherControllerError, WatcherExecutionController,
-        WatcherExecutionStatus, WatcherInput, WatcherPathEventKind, WatcherUncertainty,
-        DEFAULT_WATCHER_DEBOUNCE_INTERVAL, MAX_WATCHER_CANDIDATES_PER_BATCH,
+        WatcherExecutionError, WatcherExecutionStatus, WatcherInput, WatcherPathEventKind,
+        WatcherUncertainty, DEFAULT_WATCHER_DEBOUNCE_INTERVAL, MAX_WATCHER_CANDIDATES_PER_BATCH,
     };
     use crate::test_support::{write_file, TestDir};
     use crate::{
@@ -531,7 +533,7 @@ mod tests {
         db::{
             open_database_with_schema, read_index_state, SchemaDefinition, CURRENT_SCHEMA_VERSION,
         },
-        indexer::Indexer,
+        indexer::{ChangeApplicationRejection, Indexer},
         parser::OrgizeAdapter,
     };
     use std::{
@@ -624,6 +626,74 @@ mod tests {
         assert_eq!(
             read_index_state(&connection).expect("no-op state should load"),
             after_change
+        );
+    }
+
+    /// A PDF export batch while Org files outside the batch differ from the index.
+    fn execute_pdf_batch_after(change_org_files: impl FnOnce(&std::path::Path)) -> Vec<String> {
+        let test_dir = TestDir::new("out-of-batch-drift");
+        let config = recursive_config(&test_dir);
+        let notes = test_dir.path().join("notes");
+        let pdf = notes.join("export.pdf");
+        write_file(&notes.join("note.org"), "* Initial\n");
+        write_file(&pdf, "old");
+        let schema = SchemaDefinition::new(CURRENT_SCHEMA_VERSION, false);
+        let mut connection = open_database_with_schema(&config.db_path, &schema)
+            .expect("watcher test database should open");
+        let indexer = Indexer::new(OrgizeAdapter::new());
+        indexer
+            .rebuild(&mut connection, &config)
+            .expect("initial rebuild should succeed");
+
+        change_org_files(&notes);
+        write_file(&pdf, "new export");
+        let pdf = fs::canonicalize(&pdf).expect("candidate should canonicalize");
+        IndexerWatcherExecutor::new(&indexer, &mut connection, &config)
+            .execute(NormalizedWatcherBatch::Candidates(vec![pdf]))
+            .expect("an Org change outside the batch must not reject it");
+
+        let mut statement = connection
+            .prepare("SELECT title FROM headings WHERE level = 1 ORDER BY title")
+            .expect("title query should prepare");
+        let titles = statement
+            .query_map([], |row| row.get(0))
+            .expect("title query should run")
+            .collect::<Result<_, _>>()
+            .expect("titles should load");
+        titles
+    }
+
+    #[test]
+    fn candidate_batch_picks_up_an_org_file_changed_outside_the_batch() {
+        let titles = execute_pdf_batch_after(|notes| {
+            write_file(&notes.join("note.org"), "* Changed title\n");
+        });
+        assert_eq!(titles, ["Changed title"]);
+    }
+
+    #[test]
+    fn candidate_batch_picks_up_an_org_file_created_outside_the_batch() {
+        let titles = execute_pdf_batch_after(|notes| {
+            write_file(&notes.join("other.org"), "* Other\n");
+        });
+        assert_eq!(titles, ["Initial", "Other"]);
+    }
+
+    #[test]
+    fn candidate_batch_applies_while_an_org_file_outside_the_batch_is_invalid() {
+        let titles = execute_pdf_batch_after(|notes| {
+            fs::write(notes.join("note.org"), b"* Broken \xff\n").expect("write invalid note");
+            fs::write(notes.join("new.org"), b"* Broken \xff\n").expect("write invalid note");
+        });
+        assert_eq!(titles, ["Initial"]);
+    }
+
+    #[test]
+    fn stale_plans_are_transient_and_required_rebuilds_are_fatal() {
+        assert!(WatcherExecutionError::Rejected(ChangeApplicationRejection::Stale).is_transient());
+        assert!(
+            !WatcherExecutionError::Rejected(ChangeApplicationRejection::FullRebuildRequired)
+                .is_transient()
         );
     }
 

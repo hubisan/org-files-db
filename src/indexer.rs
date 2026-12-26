@@ -340,14 +340,20 @@ where
                     .to_str()
                     .and_then(|_| legacy_by_path.remove(&display_path(&discovered.path)))
             });
-            if !scope.includes(&discovered.path, &discovered.identity, persisted.as_ref()) {
-                if let Some(persisted) = persisted.as_ref() {
-                    slots.push(PlanningSlot::OutOfScope(PlannedFile::from_persisted(
-                        &discovered,
-                        persisted,
-                    )));
+            // An Org file outside the candidate batch can differ from its row, or
+            // have none: its event is still pending, or it was skipped earlier.
+            // Planning it here keeps it from making the whole plan stale.
+            if let Some(persisted) = persisted.as_ref() {
+                if !scope.includes(&discovered.path, &discovered.identity, Some(persisted)) {
+                    let file = PlannedFile::from_persisted(&discovered, persisted);
+                    if matches!(
+                        metadata_matches_record(&file.path, &file.file_record),
+                        Ok(true)
+                    ) {
+                        slots.push(PlanningSlot::OutOfScope(file));
+                        continue;
+                    }
                 }
-                continue;
             }
             slots.push(PlanningSlot::InScope(discovered, persisted));
         }
